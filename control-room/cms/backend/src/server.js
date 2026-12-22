@@ -31,6 +31,18 @@ function buildApp() {
 
   app.use(express.json({ limit: "1mb" }));
 
+  // A CMS that is joining the cluster copies its data first: no requests until it is ready (M-NVRs and consoles retry by themselves).
+  app.use(/^\/(console\/api|nvr\/v1|api)\//, (req, res, next) => {
+    if (!require("./services/autopilot").isJoining()) return next();
+    res.set("Retry-After", "10");
+    res.status(503).json({ error: "This CMS is joining the CMS cluster (copying the data) - it is ready in a few minutes." });
+  });
+  // Tell the M-NVRs which CMS exist: when their CMS stops, they continue with another one by themselves.
+  app.use("/nvr/v1", async (req, res, next) => {
+    try { res.set("X-CMS-Peers", await require("./services/peerList").forTrains()); } catch (_) { /* optional */ }
+    next();
+  });
+
   app.use((req, res, next) => {
     res.set({
       "X-Content-Type-Options": "nosniff",
@@ -218,6 +230,7 @@ async function main(opts = {}) {
   setInterval(checkStore, 60000).unref();
   console.log(`CMS footage store (MEDIA_ROOT): ${config.mediaRoot}`);
   await require("./services/cluster").init().catch((e) => console.warn("cluster init:", e.message));
+  await require("./services/autopilot").start().catch((e) => console.warn("cluster autopilot:", e.message));
   jobs.start();
   live.start();
   await require("./services/directory").start().catch((e) => console.warn("CMS discovery:", e.message));
@@ -230,6 +243,7 @@ async function main(opts = {}) {
   const bye = () => {
     jobs.stop();
     live.stop();
+    require("./services/autopilot").stop();
     require("./services/directory").stop();
     require("./services/vmsProxy").stopAll().catch(() => {});
     server.close(() => process.exit(0));

@@ -111,6 +111,37 @@ router.post('/alerts/:id/dismiss', wrap(async (req, res) => {
   await dismissAlert(req.user, a.id, requireText(req.body && req.body.reason, 'reason', 500));
   res.json({ ok: true });
 }));
+/**
+ * POST /alerts/ack-all { scope: 'queue' | 'open', zone_id?, dry? } - the control room acknowledges every waiting alert in its zones in ONE step.
+ *   queue = the alerts nobody has dealt with yet (status new)      open = every alert that is still open (new, routed, escalated)
+ * The alerts become 'acknowledged', the posts' unacknowledged deliveries are acknowledged too (the escalation clock stops, their bell is cleared),
+ * each alert gets its history line, one audit entry records the count. dry = only count (the screen asks "N alerts?" before it does it).
+ */
+router.post('/alerts/ack-all', wrap(async (req, res) => {
+  const b = req.body || {};
+  const statuses = b.scope === 'queue' ? ['new'] : ['new', 'routed', 'escalated'];
+  const w = where();
+  w.raw(zoneScope(req.user, 'a.zone_id', w.params, b.zone_id));
+  w.add('a.status = ANY(?::alert_status[])', statuses);
+  if (b.dry) { res.json({ count: Number((await pool.query(`SELECT COUNT(*) AS n FROM alert a ${w.sql()}`, w.params)).rows[0].n) }); return; }
+  const note = optText(b.note) || 'Acknowledged by the control room (all together)';
+  const done = await withTransaction(async (client) => {
+    const u = w.params.push(req.user.id); const nt = w.params.push(note);
+    const { rows } = await client.query(
+      `WITH t AS (SELECT a.id, a.event_time, a.status, a.zone_id FROM alert a ${w.sql()} FOR UPDATE OF a),
+            up AS (UPDATE alert a SET status = 'acknowledged' FROM t WHERE a.id = t.id AND a.event_time = t.event_time RETURNING a.id),
+            hi AS (INSERT INTO alert_history (alert_id, alert_event_time, changed_by, from_status, to_status, note)
+                   SELECT t.id, t.event_time, $${u}, t.status, 'acknowledged', $${nt} FROM t RETURNING 1),
+            de AS (UPDATE alert_delivery d SET ack_at = now(), ack_by = $${u} FROM t
+                    WHERE d.alert_id = t.id AND d.alert_event_time = t.event_time AND d.ack_at IS NULL RETURNING d.id),
+            no AS (UPDATE notification SET read_at = now() WHERE ref_entity = 'alert_delivery' AND read_at IS NULL AND ref_id IN (SELECT id FROM de) RETURNING 1)
+       SELECT (SELECT COUNT(*) FROM up) AS n`, w.params);
+    const n = Number(rows[0].n);
+    if (n) await audit(client, { user: req.user, action: 'alert.ack_all', entity: 'alert', entityId: null, zoneId: null, details: { count: n, scope: b.scope === 'queue' ? 'queue' : 'open' } });
+    return n;
+  });
+  res.json({ acknowledged: done });
+}));
 router.post('/alerts/dismiss-bulk', wrap(async (req, res) => {
   const ids = Array.isArray(req.body && req.body.ids) ? req.body.ids.map(Number).filter(Number.isInteger).slice(0, 100) : [];
   const reason = requireText(req.body && req.body.reason, 'reason', 500);

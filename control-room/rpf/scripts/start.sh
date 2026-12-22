@@ -302,7 +302,9 @@ SQL
 
 # ---------- process management ---------------------------------------------------
 pidfile() { echo "$RUN/$1.pid"; }
-running() { local f; f="$(pidfile "$1")"; [[ -f "$f" ]] && kill -0 "$(cat "$f")" 2>/dev/null; }
+# A pid file counts only when that process is really a part of THIS project: a copied project folder brings the pid files of the other PC,
+# and the same number may belong to an unrelated process here ("already running" -> this PC's own CMS would never start).
+running() { local f pid; f="$(pidfile "$1")"; [[ -f "$f" ]] || return 1; pid="$(cat "$f")"; kill -0 "$pid" 2>/dev/null || return 1; [[ -d "/proc/$pid" ]] && ! ours "$pid" && return 1; return 0; }
 port_busy() { (exec 3<>"/dev/tcp/$CFG_LOOPBACK_HOST/$1") 2>/dev/null; }
 
 spawn() { # spawn NAME WORKDIR -- [VAR=val ...] COMMAND [ARGS...]   (detached, logs to logs/NAME.log)

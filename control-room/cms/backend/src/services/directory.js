@@ -88,7 +88,7 @@ async function trainsSummary() {
     const { rows } = await pool.query(
       `SELECT n.train_no, n.mnvr_uid, n.mnvr_uid_origin_at, n.cert_fingerprint, COALESCE(n.unit_no, n.id) AS unit_no, n.name, (n.last_seen > now() - interval '2 minutes') AS online,
               (SELECT COUNT(*) FROM camera c WHERE c.nvr_id = n.id AND c.active)::int AS cameras
-         FROM nvr_unit n WHERE n.status <> 'removed' ORDER BY n.train_no NULLS LAST, 3 LIMIT 400`);
+         FROM nvr_unit n WHERE n.status <> 'removed' ORDER BY n.train_no NULLS LAST, 3`);   // every unit: there is no limit
     const by = new Map();
     for (const r of rows) {
       const k = (r.train_no || '').trim() || '-';
@@ -105,7 +105,7 @@ async function hello() {
   const time = new Date().toISOString();
   return {
     cms_uid: me.cms_uid, cms_uuid: me.cms_uuid, name: me.name, location: me.location, url: ownUrl(), version: config.version, time,
-    host: os.hostname(), stats: await cluster.localStats(), trains: await trainsSummary(), peers, sig: hmac('reply', me.cms_uid, me.cms_uuid, time),
+    host: os.hostname(), stats: await cluster.localStats(), trains: await trainsSummary(), peers, cluster: await require('./autopilot').publicState(), sig: hmac('reply', me.cms_uid, me.cms_uuid, time),
   };
 }
 
@@ -147,11 +147,15 @@ function broadcastTargets() {
   }
   return [...set];
 }
+// Every running CMS process has its own random id in its beacon. Two processes with the SAME CMS id but different process ids are two PCs
+// that use the SAME DATABASE (a copied folder pointing at the first PC's database): they are one CMS, not two. It is reported, never hidden.
+const INSTANCE = crypto.randomBytes(8).toString('hex');
+const duplicates = new Map();
 async function sendBeacon() {
   if (!sock) return;
   try {
     const me = await identity(); const ts = Date.now();
-    const msg = Buffer.from(JSON.stringify({ v: 1, uid: me.cms_uid, uuid: me.cms_uuid, name: me.name, location: me.location, port: config.port, version: config.version, ts, sig: hmac('beacon', me.cms_uid, me.cms_uuid, config.port, ts) }));
+    const msg = Buffer.from(JSON.stringify({ v: 1, uid: me.cms_uid, uuid: me.cms_uuid, name: me.name, location: me.location, port: config.port, version: config.version, inst: INSTANCE, ts, sig: hmac('beacon', me.cms_uid, me.cms_uuid, config.port, ts) }));
     for (const t of broadcastTargets()) sock.send(msg, D.port, t, () => { /* a network without broadcast: the other ways (seeds, gossip) still work */ });
   } catch (_) { /* next time */ }
 }
@@ -159,6 +163,15 @@ async function onBeacon(buf, rinfo) {
   let m; try { m = JSON.parse(buf.toString('utf8')); } catch (_) { return; }
   if (!m || m.v !== 1 || !m.uid || !m.port || !freshTs(m.ts) || !same(m.sig || '', hmac('beacon', m.uid, m.uuid, m.port, m.ts))) return;
   try {
+    const own = await identity();
+    if (m.uid === own.cms_uid) {
+      if (m.inst && m.inst !== INSTANCE) {
+        const url = `http://${rinfo.address}:${Number(m.port)}`;
+        if (!duplicates.has(url)) await event('error', `Another computer (${url}) runs a CMS with the SAME database id (${m.uid}). A CMS needs its own database on its own computer: it is the same CMS twice, so it cannot be shown or shared as a second one.`);
+        duplicates.set(url, { url, name: m.name, at: Date.now() });
+      }
+      return;
+    }
     await note({ cms_uid: m.uid, cms_uuid: m.uuid, name: m.name, location: m.location, version: m.version, url: `http://${rinfo.address}:${Number(m.port)}` }, { source: 'broadcast', heard: true });
   } catch (e) { console.warn('directory:', e.message); }
 }
@@ -191,15 +204,15 @@ async function checkPeer(row) {
             last_ok_at = CASE WHEN $2 THEN now() ELSE last_ok_at END, last_seen = CASE WHEN $2 THEN now() ELSE last_seen END,
             name = COALESCE($6, name), location = COALESCE($7, location), version = COALESCE($8, version), host = COALESCE($9, host),
             stats = CASE WHEN $2 THEN $10::jsonb ELSE stats END, trains = CASE WHEN $2 THEN $11::jsonb ELSE trains END,
-            url = COALESCE($12, url), forgotten_at = CASE WHEN $2 THEN NULL ELSE forgotten_at END
+            url = COALESCE($12, url), cluster = CASE WHEN $2 THEN $13::jsonb ELSE cluster END, forgotten_at = CASE WHEN $2 THEN NULL ELSE forgotten_at END
       WHERE cms_uid = $1`,
     [row.cms_uid, ok, rtt, skew, err, ok ? info.name : null, ok ? info.location : null, ok ? info.version : null, ok ? info.host : null,
-      JSON.stringify(ok ? info.stats || {} : {}), JSON.stringify(ok ? info.trains || [] : []), null]);
+      JSON.stringify(ok ? info.stats || {} : {}), JSON.stringify(ok ? info.trains || [] : []), null, JSON.stringify(ok ? info.cluster || {} : {})]);
   const label = row.name || row.cms_uid;
   if (ok && !prevOk && row.last_ok_at) await event('up', `${label} (${row.cms_uid}) is reachable again`);
   else if (!ok && prevOk) await event('down', `${label} (${row.cms_uid}) cannot be reached (${err})`);
   // gossip: the CMS it knows that I do not
-  if (ok && Array.isArray(info.peers)) for (const p of info.peers.slice(0, 50)) if (p && p.url) await note({ cms_uid: p.cms_uid, name: p.name, location: p.location, url: p.url }, { source: 'gossip', learnedFrom: row.cms_uid }).catch(() => {});
+  if (ok && Array.isArray(info.peers)) for (const p of info.peers) if (p && p.url) await note({ cms_uid: p.cms_uid, name: p.name, location: p.location, url: p.url }, { source: 'gossip', learnedFrom: row.cms_uid }).catch(() => {});
   return ok;
 }
 
@@ -245,13 +258,12 @@ async function refresh() {
   let up = 0;
   await Promise.all(rows.map(async (r) => { if (await checkPeer(r).catch(() => false)) up++; }));
   const known = new Set(rows.map((r) => (r.url || '').replace(/\/+$/, '')));
-  for (const url of D.seeds) {
-    if (known.has(url.replace(/\/+$/, ''))) continue;
+  await Promise.all(D.seeds.filter((url) => !known.has(url.replace(/\/+$/, ''))).map(async (url) => {
     try {
       const r = await callHello(url);
       await note({ cms_uid: r.j.cms_uid, cms_uuid: r.j.cms_uuid, name: r.j.name, location: r.j.location, version: r.j.version, url: url.replace(/\/+$/, '') }, { source: 'config', heard: true });
     } catch (_) { /* not up yet: tried again next round */ }
-  }
+  }));
   const adopted = await reconcileUids().catch((e) => { console.warn('directory: reconcile:', e.message); return 0; });
   return `${rows.length} other CMS known, ${up} answering${adopted ? `, ${adopted} M-NVR id(s) unified` : ''}`;
 }
@@ -313,7 +325,7 @@ async function overview() {
   const trainSet = new Set(); let units = 0;
   for (const n of all) for (const t of n.trains || []) { if (t.train_no) trainSet.add(`${n.cms_uid}|${String(t.train_no).toLowerCase()}`); units += (t.units || []).length; }
   return {
-    enabled: D.enabled, port: D.port, self: me, peers: shown, forgotten: peers.length - shown.length,
+    enabled: D.enabled, port: D.port, self: me, peers: shown, duplicates: [...duplicates.values()].filter((d) => Date.now() - d.at < 120000), forgotten: peers.length - shown.length,
     summary: { cms: all.length, online, offline: all.length - online, mnvrs: units, mnvrs_online: sum('nvrs_online'), trains: trainSet.size },
   };
 }
@@ -329,4 +341,4 @@ async function rename({ name, location }) {
   return me.cms_uid;
 }
 
-module.exports = { identity, hello, requireKey, start, stop, refresh, reconcileUids, overview, forget, rename, note, ownUrl };
+module.exports = { identity, hello, requireKey, start, stop, refresh, reconcileUids, overview, forget, rename, note, ownUrl, fpTag };

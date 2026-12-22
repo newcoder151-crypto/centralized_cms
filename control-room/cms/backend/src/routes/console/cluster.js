@@ -14,7 +14,7 @@ const { badRequest, notFound, conflict, wrap } = require('../../errors');
  */
 const router = express.Router();
 
-router.get('/cluster', wrap(async (req, res) => { res.json({ ...(await cluster.overview()), directory: await directory.overview() }); }));
+router.get('/cluster', wrap(async (req, res) => { res.json({ ...(await cluster.overview()), directory: await directory.overview(), auto: require('../../services/autopilot').statusInfo(), copies: String(require('../../config').cluster.footageCopies) }); }));
 
 /** Rename / relocate THIS CMS. Works with or without a replication cluster (the name lives in cms_identity; a clustered CMS also updates its registry row). */
 router.patch('/cluster/self', requireAdmin, wrap(async (req, res) => {

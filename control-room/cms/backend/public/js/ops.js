@@ -364,6 +364,42 @@
       },
     });
   }
+  // Acknowledge every waiting alert in one step (scope: "queue" = not yet dealt with, "open" = every open alert); asks how many first.
+  const ackAllBtn = (scope) =>
+    h(
+      "button",
+      {
+        class: "btn primary",
+        onclick: async () => {
+          const q = { scope, zone_id: S.params.zone_id || undefined };
+          let n;
+          try {
+            n = (await api("/alerts/ack-all", { method: "POST", body: { ...q, dry: true } })).count;
+          } catch (e) {
+            toast(e.message);
+            return;
+          }
+          if (!n) {
+            toast("No alerts are waiting");
+            return;
+          }
+          C.confirm(
+            `Acknowledge ${n} alert${n === 1 ? "" : "s"}?`,
+            scope === "queue"
+              ? "Every alert in the queue is marked acknowledged."
+              : "Every open alert is marked acknowledged and the posts' unacknowledged alerts are cleared.",
+            "Acknowledge all",
+            async () => {
+              const r = await api("/alerts/ack-all", { method: "POST", body: q });
+              toast(`${r.acknowledged} alert${r.acknowledged === 1 ? "" : "s"} acknowledged`);
+              C.refresh();
+            },
+          );
+        },
+      },
+      C.ic("check", 14),
+      "Acknowledge all",
+    );
   const quickSend = (id, incident) =>
     actionBtn(
       incident ? "Send + incident" : "Forward to nearest",
@@ -507,7 +543,7 @@
     return h(
       "div",
       {},
-      head("Alert queue", C.zoneSelect(), bulk),
+      head("Alert queue", C.zoneSelect(), ackAllBtn("queue"), bulk),
       h(
         "div",
         { class: "filterbar" },
@@ -679,6 +715,7 @@
         "Alerts",
         C.zoneSelect(),
         h("span", { class: "muted" }, `${d.total} found`),
+        ackAllBtn("open"),
       ),
       bar,
       table(

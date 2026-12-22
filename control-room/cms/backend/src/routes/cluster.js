@@ -15,7 +15,12 @@ const { notFound, badRequest, wrap } = require('../errors');
  *   GET  /cluster/health                    anybody (a CMS asks "are you there?"): who I am, nothing secret
  *   GET  /cluster/internal/media/:kind/:id  signed: the bytes of a recording that is on MY disk (footage | evidence), with Range
  *   GET  /cluster/internal/info             signed: what data range I hold (a joining CMS needs it to prepare its partitions)
- *   POST /cluster/internal/join             signed: give a joining CMS its node number
+ *   POST /cluster/internal/join             signed: give a joining CMS its node number (and tell it who is in the cluster)
+ *   GET  /cluster/internal/wal-lsn          signed: where my write-ahead log is now (a joining CMS uses it for a loss-free hand-off)
+ *   GET  /cluster/internal/applied          signed: what I have received so far from node ?origin=
+ *   GET  /cluster/internal/mesh-status      signed: do I receive the changes of node ?from= (is that link running)
+ *   POST /cluster/internal/nudge            signed: "look at the cluster now" (a CMS has just joined)
+ *   GET  /cluster/internal/mnvr-by-fp       signed: the id I gave the M-NVR whose certificate has this tag (one id per unit, across all CMS)
  */
 const router = express.Router();
 
@@ -75,13 +80,28 @@ internal.get('/info', wrap(async (req, res) => {
   const a = (await pool.query(`SELECT min(event_time) AS first, max(event_time) AS last FROM alert`)).rows[0];
   const g = (await pool.query(`SELECT min(recorded_at) AS first, max(recorded_at) AS last FROM gps_point`).catch(() => ({ rows: [{}] }))).rows[0];
   const me = await cluster.self();
-  res.json({ cluster_id: me.cluster_id, alert_first: a.first, alert_last: a.last, gps_first: g.first, gps_last: g.last });
+  res.json({ cluster_id: me ? me.cluster_id : null, alert_first: a.first, alert_last: a.last, gps_first: g.first, gps_last: g.last, db: cluster.dbEndpoint() });
 }));
 
 internal.post('/join', express.json(), wrap(async (req, res) => {
-  const { name, location, url, node_uuid } = req.body || {};
+  const { name, location, url, node_uuid, db } = req.body || {};
   if (!name || !node_uuid) throw badRequest('name and node_uuid are required');
-  res.json(await cluster.allocateNode({ name: String(name).slice(0, 80), location: location && String(location).slice(0, 120), url: url && String(url).slice(0, 200), node_uuid }));
+  try {
+    res.json(await cluster.allocateNode({ name: String(name).slice(0, 80), location: location && String(location).slice(0, 120), url: url && String(url).slice(0, 200), node_uuid, db }, { hop: !!req.get('x-cluster-hop') }));
+  } catch (e) { if (e.status) { const { HttpError } = require('../errors'); throw new HttpError(e.status, e.message); } throw e; }
+}));
+
+const autopilot = require('../services/autopilot');
+internal.post('/join-done', express.json(), wrap(async (req, res) => { cluster.joinDone((req.body || {}).node_uuid); res.json({ ok: true }); }));
+internal.get('/wal-lsn', wrap(async (req, res) => { res.json(await autopilot.walLsn()); }));
+internal.get('/applied', wrap(async (req, res) => { res.json(await autopilot.appliedFrom(Number(req.query.origin))); }));
+internal.get('/mesh-status', wrap(async (req, res) => { res.json(await autopilot.meshStatus(Number(req.query.from))); }));
+internal.post('/nudge', express.json(), wrap(async (req, res) => { autopilot.nudge(); res.json({ ok: true }); }));
+internal.get('/mnvr-by-fp', wrap(async (req, res) => {
+  const tag = String(req.query.tag || '');
+  if (!/^[0-9a-f]{24}$/.test(tag)) throw badRequest('bad tag');
+  const r = (await pool.query(`SELECT mnvr_uid, mnvr_uid_origin_at FROM nvr_unit WHERE status <> 'removed' AND substr(encode(sha256(convert_to(cert_fingerprint, 'UTF8')), 'hex'), 1, 24) = $1 LIMIT 1`, [tag])).rows[0];
+  res.json(r ? { found: true, mnvr_uid: r.mnvr_uid, origin_at: r.mnvr_uid_origin_at } : { found: false });
 }));
 
 router.use('/internal', internal);

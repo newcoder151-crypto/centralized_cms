@@ -37,7 +37,7 @@ CFG_CMS_PORT="$(cfg_need CMS_PORT)"; CFG_RPF_PORT="$(cfg_need RPF_PORT)"; CFG_LO
 # several CMS finding each other (config/control-room.conf; an environment variable of the same name wins for this run). Exported: CMS + RPF read them.
 export_cluster_conf() {
   local k v
-  for k in CMS_DISCOVERY CMS_DISCOVERY_PORT CMS_CLUSTER_KEY CMS_DISCOVERY_BROADCAST CMS_SEED_URLS CMS_NODE_NAME CMS_NODE_LOCATION EVIDENCE_COPY EVIDENCE_LOCK_FILES EVIDENCE_IMMUTABLE EVIDENCE_AUDIT_MINUTES EVIDENCE_AUDIT_BUDGET_MB EVIDENCE_TRASH_DAYS; do
+  for k in CMS_DISCOVERY CMS_DISCOVERY_PORT CMS_CLUSTER_KEY CMS_DISCOVERY_BROADCAST CMS_SEED_URLS CMS_NODE_NAME CMS_NODE_LOCATION CMS_CLUSTER CMS_FOOTAGE_COPIES CMS_PEER_NETWORKS CMS_PG_PEER_CAPACITY CMS_PG_MAX_SLOT_WAL_MB CMS_CLUSTER_START_DELAY_S CMS_MIRROR_PER_TICK CMS_REPL_USER EVIDENCE_COPY EVIDENCE_LOCK_FILES EVIDENCE_IMMUTABLE EVIDENCE_AUDIT_MINUTES EVIDENCE_AUDIT_BUDGET_MB EVIDENCE_TRASH_DAYS; do
     v="${!k:-}"; [[ -n "$v" ]] || v="$(cfg "$k")"
     export "$k=$v"
   done
@@ -73,10 +73,20 @@ offline_install() {
 # ---- this PC's address, as shown in the messages and shown in the messages ------------------------------------------------
 # Order: --ip <address> (saved in data/host-ip) or HOST_IP; else an address starting with PREFERRED_NETWORK_PREFIX (config/control-room.conf); else any address not starting with SKIP_NETWORK_PREFIXES /
 # docker / loopback; else the first one. (A PC with several network cards no longer prints the wrong one.)
+# The saved address (data/host-ip) belongs to the PC that saved it. When this project folder was COPIED to another PC the file comes along,
+# and that PC would announce the first PC's address as its own: so it counts only on the PC that wrote it, or when the address is really one of this PC's.
+pc_id() { cat /etc/machine-id 2>/dev/null || hostname; }
+save_ip() { echo "$1" > "$ROOT/data/host-ip"; pc_id > "$ROOT/data/host-ip.pc"; }
+saved_ip_ok() {
+  local f="$ROOT/data/host-ip" ip; [[ -s "$f" ]] || return 1
+  [[ -s "$f.pc" && "$(cat "$f.pc")" == "$(pc_id)" ]] && return 0
+  for ip in $(hostname -I 2>/dev/null); do [[ "$ip" == "$(head -n1 "$f")" ]] && { pc_id > "$f.pc"; return 0; }; done
+  return 1
+}
 my_ip() {
   local f="$ROOT/data/host-ip" ip ips p skip; ips="$(hostname -I 2>/dev/null)"
   [[ -n "${HOST_IP:-}" ]] && { echo "$HOST_IP"; return; }
-  [[ -s "$f" ]] && { head -n1 "$f"; return; }
+  saved_ip_ok && { head -n1 "$f"; return; }
   if [[ -n "$CFG_PREFERRED_PREFIX" ]]; then for ip in $ips; do [[ "$ip" == "$CFG_PREFERRED_PREFIX"* ]] && { echo "$ip"; return; }; done; fi
   for ip in $ips; do
     [[ "$ip" == *:* || "$ip" != *.*.*.* ]] && continue
@@ -97,22 +107,46 @@ pick_ip() {
   echo "    t) type another address"
   read -r -p "  Which address should the other PC use to reach this one? [Enter = $def] " choice
   case "$choice" in "") ip="$def";; t|T) read -r -p "  address: " ip;; *[!0-9]*) ip="$choice";; *) ip="${list[$((choice-1))]:-$def}";; esac
-  [[ -n "$ip" ]] && { echo "$ip" > "$f"; say "using $ip   (change any time:  bash start.sh choose-ip)"; }
+  [[ -n "$ip" ]] && { save_ip "$ip"; say "using $ip   (change any time:  bash start.sh choose-ip)"; }
   return 0
 }
 
 # ---- every CMS + RPF account -> Admin@123 -------------------------------------------------------------------------------------
 DEFAULT_PW="Admin@123"
+# The "accounts were reset once" marker belongs to THIS database, not to the folder: a folder copied to another PC brings the marker along, and the
+# new PC's own (new) database would never get its accounts reset - Admin@123 would not work there.
+db_psql() {   # run SQL in this CMS database as its own role
+  local u n pw; u="$(envget "$RPFD/.env" DB_USER)"; u="${u:-$CFG_DB_USER}"; n="$(envget "$RPFD/.env" DB_NAME)"; n="${n:-$CFG_DB_NAME}"; pw="$(envget "$RPFD/.env" DB_PASSWORD)"
+  PGPASSWORD="$pw" psql -h "$CFG_DB_HOST" -p "$CFG_DB_PORT" -U "$u" -d "$n" -tAc "$1" 2>/dev/null | head -n1
+}
+cms_uid_raw() { db_psql "select cms_uid from cms_identity"; }
+mark_passwords_reset() { mkdir -p "$ROOT/data"; cms_uid_raw > "$ROOT/data/.passwords-reset"; }
+passwords_reset_done() {
+  local f="$ROOT/data/.passwords-reset" uid mark; [[ -f "$f" ]] || return 1
+  uid="$(cms_uid_raw)"; mark="$(head -n1 "$f" 2>/dev/null)"
+  [[ -n "$uid" && "$mark" == "$uid" ]] && return 0
+  # a marker from an older version is empty: it counts only if this database has really been used (somebody signed in / changed a password)
+  [[ -z "$mark" && "$(db_psql "select count(*) from audit_log where action in ('auth.login','auth.password.changed')")" =~ ^[1-9] ]] && return 0
+  return 1
+}
 do_reset_passwords() {
-  local ok=1
+  local ok=1 force="${1:-}"
+  # a CMS that has joined a cluster has the cluster's accounts: they are never reset AUTOMATICALLY from here (it would reset them on every CMS).
+  # "bash start.sh reset-passwords" is a deliberate request: it is done, and it applies to every CMS of the cluster (the accounts are shared).
+  if [[ "$(cluster_member)" == "1" ]]; then
+    if [[ -z "$force" ]]; then mark_passwords_reset; say "this CMS is part of a CMS cluster: the accounts come from the cluster (not reset)"; return 0; fi
+    warn "this CMS is part of a CMS cluster: the accounts are shared, so every CMS of the cluster gets the new passwords"
+  fi
   say "setting every CMS + RPF account to $DEFAULT_PW"
   # CMS + RPF share one users table
   ( cd "$RPFD" && node -e "
       const bcrypt = require('bcryptjs'); const { pool } = require('./src/db');
       (async () => { const h = await bcrypt.hash(process.argv[1], 10);
         const r = await pool.query(\"UPDATE users SET password_hash = \$1 WHERE username <> 'system'\", [h]);
-        console.log('  CMS + RPF accounts updated: ' + r.rowCount); await pool.end(); })().catch((e) => { console.error('  CMS/RPF: ' + e.message); process.exit(1); })" "$DEFAULT_PW" ) || ok=0
-  if [[ $ok == 1 ]]; then touch "$ROOT/data/.passwords-reset"; say "done - every login starts as $DEFAULT_PW and MUST be changed at the first sign-in (portal: the address without /console/ or /rpf/)"; else warn "some accounts could not be updated - run again once the apps are up:  bash start.sh reset-passwords"; fi
+        let n = r.rowCount;
+        if (!n) { await pool.query(\"INSERT INTO users (username, password_hash, role) VALUES ('admin', \$1, 'super_admin')\", [h]); n = 1; console.log('  there was no account at all: created the account  admin'); }
+        console.log('  CMS + RPF accounts updated: ' + n); await pool.end(); })().catch((e) => { console.error('  CMS/RPF: ' + e.message); process.exit(1); })" "$DEFAULT_PW" ) || ok=0
+  if [[ $ok == 1 ]]; then mark_passwords_reset; say "done - every login starts as $DEFAULT_PW and MUST be changed at the first sign-in (portal: the address without /console/ or /rpf/)"; else warn "some accounts could not be updated - run again once the apps are up:  bash start.sh reset-passwords"; fi
   return 0
 }
 
@@ -423,7 +457,7 @@ do_trains() {
 }
 
 mkdir -p "$ROOT/data"
-_args=(); while [[ $# -gt 0 ]]; do if [[ "$1" == "--ip" ]]; then shift; [[ -n "${1:-}" ]] && echo "$1" > "$ROOT/data/host-ip"; else _args+=("$1"); fi; shift; done
+_args=(); while [[ $# -gt 0 ]]; do if [[ "$1" == "--ip" ]]; then shift; [[ -n "${1:-}" ]] && save_ip "$1"; else _args+=("$1"); fi; shift; done
 set -- ${_args[@]+"${_args[@]}"}
 
 CMD="start"; DEMO=0; ARG=""
@@ -438,10 +472,101 @@ cms_uid_line() {
   PGPASSWORD="$pw" psql -h "$CFG_DB_HOST" -p "$CFG_DB_PORT" -U "$u" -d "$n" -tAc "select cms_uid || '  (' || coalesce(name,'') || ')' from cms_identity" 2>/dev/null | head -n1
 }
 
+
+# ---- CMS cluster: everything PostgreSQL needs so that CMS share their data by themselves (services/autopilot.js does the rest) ----------
+cluster_on() { local v="${CMS_CLUSTER:-on}"; v="${v,,}"; [[ "$v" != "off" && "$v" != "no" && "$v" != "0" && "$v" != "false" ]]; }
+cluster_local_db() { local h; for h in $CFG_LOCAL_HOSTS $(hostname -I 2>/dev/null) "$(hostname)"; do [[ "$CFG_DB_HOST" == "$h" ]] && return 0; done; return 1; }
+# Every CMS has its OWN database on its OWN PC (they share data by replicating, not by sharing one database). A DB_HOST that is another PC - typically
+# a config/control-room.conf copied from the first PC - would run the first PC's CMS a second time here: same id, same data, shown as ONE CMS.
+# So with CMS_CLUSTER on, a database that is not on this PC is replaced by this PC's own (CMS_OWN_DATABASE=no in the conf keeps a remote database).
+own_database_guard() {
+  cluster_on || return 0
+  [[ "${CMS_OWN_DATABASE:-$(cfg CMS_OWN_DATABASE)}" == "no" ]] && return 0
+  cluster_local_db && return 0
+  warn "DB_HOST=$CFG_DB_HOST is not this PC. Every CMS needs its own database: using this PC's own ($CFG_LOOPBACK_HOST). (Set CMS_OWN_DATABASE=no in $CFG to use a database on another PC.)"
+  CFG_DB_HOST="$CFG_LOOPBACK_HOST"; export DB_HOST="$CFG_LOOPBACK_HOST"
+}
+cluster_member() {   # prints 1 when this database is part of a cluster
+  local u n pw; u="$(envget "$RPFD/.env" DB_USER)"; u="${u:-$CFG_DB_USER}"; n="$(envget "$RPFD/.env" DB_NAME)"; n="${n:-$CFG_DB_NAME}"; pw="$(envget "$RPFD/.env" DB_PASSWORD)"
+  [[ -n "$pw" ]] || { echo 0; return; }
+  [[ "$(PGPASSWORD="$pw" psql -h "$CFG_DB_HOST" -p "$CFG_DB_PORT" -U "$u" -d "$n" -tAc "select count(*) from cms_cluster_config" 2>/dev/null | head -n1)" =~ ^[1-9] ]] && echo 1 || echo 0
+}
+pg_su_db() {   # pg_su in a given database
+  local db="$1" sql="$2" sp su
+  if [[ $EUID -eq 0 ]]; then ( cd /tmp && runuser -u postgres -- psql -d "$db" -qtAc "$sql" ) 2>/dev/null && return 0
+  elif command -v sudo >/dev/null; then ( cd /tmp && sudo -u postgres psql -d "$db" -qtAc "$sql" ) 2>/dev/null && return 0; fi
+  sp="$(envget "$RPFD/.env" PG_SUPERUSER_PASSWORD)"; su="$(envget "$RPFD/.env" PG_SUPERUSER)"
+  [[ -n "$sp" ]] && PGPASSWORD="$sp" psql -h "$CFG_DB_HOST" -p "$CFG_DB_PORT" -U "${su:-$CFG_DB_ADMIN_USER}" -d "$db" -qtAc "$sql" 2>/dev/null
+}
+# 1. server settings (need ONE restart of PostgreSQL, only when something has to change). Room for CMS_PG_PEER_CAPACITY other CMS (default 256).
+cluster_pg_settings() {
+  cluster_on || return 0
+  cluster_local_db || { say "the database is not on this PC: PostgreSQL must be prepared for the CMS cluster on its own PC (wal_level=logical, replication slots)"; return 0; }
+  local cap="${CMS_PG_PEER_CAPACITY:-256}"; [[ "$cap" =~ ^[0-9]+$ ]] || cap=256
+  local want=("wal_level=logical" "max_replication_slots=$((cap*2+8))" "max_wal_senders=$((cap*2+8))" "max_logical_replication_workers=$((cap*2+8))" "max_worker_processes=$((cap*2+32))")
+  local wal="${CMS_PG_MAX_SLOT_WAL_MB:-}"; [[ "$wal" =~ ^[0-9]+$ ]] && want+=("max_slot_wal_keep_size=${wal}MB")
+  local kv k v cur sql="" restart=0 la; la="$(pg_su "SHOW listen_addresses")"
+  for kv in "${want[@]}"; do
+    k="${kv%%=*}"; v="${kv#*=}"; cur="$(pg_su "SHOW $k")"
+    [[ -n "$cur" ]] || { warn "cannot read PostgreSQL settings as its superuser - the CMS cluster needs: ${want[*]}"; return 0; }
+    if [[ "${cur,,}" != "${v,,}" ]]; then
+      if [[ "$k" == "max_slot_wal_keep_size" ]]; then pg_su "ALTER SYSTEM SET $k = '$v'" >/dev/null; pg_su "SELECT pg_reload_conf()" >/dev/null; continue; fi
+      # never lower a setting somebody raised
+      if [[ "$v" =~ ^[0-9]+$ && "$cur" =~ ^[0-9]+$ && "$cur" -gt "$v" ]]; then continue; fi
+      pg_su "ALTER SYSTEM SET $k = '$v'" >/dev/null || { warn "cannot set $k"; return 0; }; restart=1
+    fi
+  done
+  case "$la" in "*"|"0.0.0.0") ;; *) pg_su "ALTER SYSTEM SET listen_addresses = '*'" >/dev/null && restart=1;; esac
+  if [[ $restart == 1 ]]; then
+    local PS=""; [[ $EUID -ne 0 ]] && PS="sudo"
+    say "PostgreSQL restarts once to be ready for the CMS cluster (wal_level=logical, room for $cap other CMS)"
+    { $PS systemctl restart postgresql || $PS service postgresql restart; } >/dev/null 2>&1 || warn "could not restart PostgreSQL - restart it yourself"
+    for _ in $(seq 1 30); do pg_isready -q -h "$CFG_DB_HOST" -p "$CFG_DB_PORT" 2>/dev/null && break; sleep 1; done
+  fi
+}
+# 2. the read-only replication account, the right to subscribe, and the network (after the database and its tables exist)
+cluster_pg_roles() {
+  cluster_on || return 0
+  local key="${CMS_CLUSTER_KEY:-}" ru="${CMS_REPL_USER:-cms_repl}" u n pw
+  [[ -n "$key" ]] || { warn "CMS_CLUSTER_KEY is empty in $CFG - CMS cannot share data without it"; return 0; }
+  [[ "$key" == "ipvss-change-this-cluster-key" ]] && warn "CMS_CLUSTER_KEY in $CFG is still the example value. It now also protects the data sharing between the CMS: CHANGE it (the same on every CMS)."
+  cluster_local_db || return 0
+  u="$(envget "$RPFD/.env" DB_USER)"; u="${u:-$CFG_DB_USER}"; n="$(envget "$RPFD/.env" DB_NAME)"; n="${n:-$CFG_DB_NAME}"
+  pw="$(printf 'ipvss-repl|%s' "$key" | sha256sum | cut -c1-32)"
+  [[ "$ru" =~ ^[a-z_][a-z0-9_]*$ ]] || { warn "CMS_REPL_USER is not a valid role name"; return 0; }
+  pg_su "DO \$\$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '$ru') THEN CREATE ROLE $ru LOGIN REPLICATION PASSWORD '$pw'; END IF; END \$\$" >/dev/null
+  pg_su "ALTER ROLE $ru LOGIN REPLICATION PASSWORD '$pw'" >/dev/null || { warn "cannot create the replication account $ru - the CMS cluster stays off"; return 0; }
+  pg_su "GRANT pg_create_subscription TO \"$u\"" >/dev/null || warn "cannot grant pg_create_subscription to $u (PostgreSQL 16 or newer is needed for the CMS cluster)"
+  pg_su_db "$n" "GRANT SELECT ON ALL TABLES IN SCHEMA public TO $ru; ALTER DEFAULT PRIVILEGES FOR ROLE \"$u\" IN SCHEMA public GRANT SELECT ON TABLES TO $ru" >/dev/null
+  # the network the other CMS PCs are in
+  local want="${CMS_PEER_NETWORKS:-auto}" nets net
+  [[ "$want" == "none" ]] && return 0
+  nets="$want"; if [[ "$want" == "auto" ]]; then nets="$(own_network)"; [[ -n "$nets" ]] || { warn "could not work out this PC's network: set CMS_PEER_NETWORKS in $CFG"; return 0; }; fi
+  for net in $nets; do ( allow_peer_network "$net" "$ru" "$n" ) || warn "could not open $net for the other CMS"; done
+}
+allow_peer_network() {
+  local net="$1" ru="$2" n="$3" PS=""; [[ $EUID -ne 0 ]] && PS="sudo"
+  [[ "$net" =~ ^[0-9a-fA-F:.]+(/[0-9]+)?$ ]] || { warn "not a network: $net"; return 1; }
+  [[ "$net" == */* ]] || { [[ "$net" == *:* ]] && net="$net/128" || net="$net/32"; }
+  local hba; hba="$(pg_su "SHOW hba_file")"; [[ -n "$hba" ]] || return 1
+  if ! $PS grep -qE "^host[[:space:]]+$n[[:space:]]+$ru[[:space:]]+${net//\//\\/}[[:space:]]" "$hba" 2>/dev/null; then
+    printf '\n# IPVSS CMS cluster (added by start.sh)\nhost    %s    %s    %s    scram-sha-256\n' "$n" "$ru" "$net" | $PS tee -a "$hba" >/dev/null || return 1
+    pg_su "SELECT pg_reload_conf()" >/dev/null; say "CMS cluster: $net may read this database for data sharing (account $ru)"
+  fi
+  local fw="${MANAGE_FIREWALL:-$(cfg MANAGE_FIREWALL)}"; fw="${fw:-auto}"
+  if [[ "$fw" != "no" ]] && command -v ufw >/dev/null 2>&1 && { [[ "$fw" == "yes" ]] || $PS ufw status 2>/dev/null | grep -q "^Status: active"; }; then
+    local p; for p in "$CFG_DB_PORT" "$CFG_CMS_PORT"; do $PS ufw allow from "$net" to any port "$p" proto tcp >/dev/null 2>&1 || true; done
+    [[ -n "${CFG_DISCOVERY_PORT:-}" ]] && $PS ufw allow from "$net" to any port "$CFG_DISCOVERY_PORT" proto udp >/dev/null 2>&1 || true
+  fi
+  return 0
+}
+
 do_start() {
-  [[ -t 0 && ! -s "$ROOT/data/host-ip" ]] && pick_ip   # first start: you choose this PC's address
+  own_database_guard
+  [[ -t 0 ]] && ! saved_ip_ok && pick_ip   # first start: you choose this PC's address
   ensure_system
   ensure_postgres
+  cluster_pg_settings
   remove_obsolete
   for d in "$RPFD" "$CMSD/backend"; do ensure_npm "$d"; done
 
@@ -466,6 +591,7 @@ do_start() {
   fi
   CMS_PORT="$CFG_CMS_PORT"
   wait_url "http://$CFG_LOOPBACK_HOST:$CMS_PORT/health" 60 || die "CMS does not answer on :$CMS_PORT (see logs/cms-rpf-start.log)"
+  cluster_pg_roles
   verify_media
   do_check_footage quiet     # footage that sits in an older folder is moved into the shared one
   if [[ $DEMO == 1 ]]; then
@@ -476,7 +602,7 @@ do_start() {
   fi
 
 
-  [[ -f "$ROOT/data/.passwords-reset" ]] || do_reset_passwords   # once: every CMS / RPF account -> Admin@123
+  passwords_reset_done || do_reset_passwords   # once: every CMS / RPF account -> Admin@123
   TRAIN_NETS=""; auto_allow_trains
 
   local me; me="$(my_ip)"; me="${me:-<this-pc-ip>}"
@@ -487,7 +613,7 @@ do_start() {
     CMS     http://$me:$CMS_PORT/console/         operator, zone_admin, super_admin
     RPF     http://$me:$CMS_PORT/rpf/             post_user (a super admin opens it as a chosen post)
     VMS     http://$me:$CMS_PORT/vms/             vms_user, super_admin   (the old RPF address :$CFG_RPF_PORT shows the portal too)
-  Other CMS on this network find this one by themselves (Cluster tab). Unique id of this CMS: $(cms_uid_line)
+  Other CMS on this network find this one and SHARE their data with it by themselves (Cluster tab): run  bash start.sh  on another PC, nothing else. Unique id of this CMS: $(cms_uid_line)  -  address ${CMS_PUBLIC_URL:-?}, its own database on $CFG_DB_HOST
   Footage folder (CMS + RPF share it): $MEDIA_DIR
   Trains allowed to connect: ${TRAIN_NETS:-none}   (ALLOW_TRAIN_NETWORKS in $CFG; one more PC: bash start.sh allow-train <ip>)
   On each train PC:              bash start.sh --cms $me
@@ -503,7 +629,7 @@ case "$CMD" in
   stop) do_stop ;;
   restart) do_stop; do_start ;;
   status) (cd "$RPFD" && bash scripts/start.sh status) 2>&1 | tail -n 8 ;;
-  reset-passwords) do_reset_passwords ;;
+  reset-passwords) do_reset_passwords force ;;
   check-footage) do_check_footage ;;
   diagnose-footage) do_diagnose_footage ;;
   allow-train) do_allow_train "$ARG" ;;

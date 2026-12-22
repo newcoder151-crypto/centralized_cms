@@ -1465,126 +1465,116 @@
   const shortId = (u) => String(u || '').slice(0, 8);
   V.cluster = async () => {
     const d = await api('/cluster');
-    const admin = C.isAdmin(); const sup = S.me && S.me.role === 'super_admin';
+    const admin = C.isAdmin();
     const reload = () => C.refresh();
-    const tile = (text, n, cls, hint) => h('div', { class: `tile static ${cls || ''}`, title: hint || '' }, h('b', {}, n), h('span', {}, text));
-
     const dir = d.directory || { self: {}, peers: [], summary: {} };
     const mine = dir.self || {};
-    const editSelf = () => C.formDialog({ title: `This CMS (${mine.cms_uid})`, sub: 'The name and place the other CMS and the people at the posts see. The unique id never changes.', submitLabel: 'Save',
+    const A = d.auto || {};
+    const norm = (u) => String(u || '').replace(/\/+$/, '');
+
+    // ---- one list of CMS, whether or not the data is shared yet ----
+    const peers = [mine, ...(dir.peers || [])];
+    const dirOf = (n) => peers.find((p) => (p.cms_uuid && p.cms_uuid === n.node_uuid) || (p.url && n.url && norm(p.url) === norm(n.url))) || {};
+    // a CMS that is known on the network but is not (yet) sharing data with this one is listed too - never hidden
+    const loose = d.clustered
+      ? (dir.peers || []).filter((p) => !d.nodes.some((n) => (p.cms_uuid && p.cms_uuid === n.node_uuid) || (p.url && n.url && norm(p.url) === norm(n.url)))).map((p) => ({ key: p.cms_uid, name: p.name, location: p.location, url: p.url, me: false, loose: true, status: p.status, error: p.error, stats: p.stats || {}, trains: p.trains || [], id: p.cms_uid, version: p.version, rtt: p.rtt_ms, skew: p.skew_ms, seen: p.seen_age_s, why: (p.cluster || {}).reason || ((p.cluster || {}).clustered ? '' : 'not in the cluster yet'), dirRow: p }))
+      : [];
+    const rows = (d.clustered
+      ? d.nodes.map((n) => { const p = dirOf(n); return { key: n.node_uuid, name: n.name, location: n.location, url: n.url, me: !!n.is_me, status: n.status, error: n.error, stats: n.stats || p.stats || {}, trains: p.trains || [], id: p.cms_uid, version: n.version, rtt: n.rtt_ms, skew: n.skew_ms, seen: n.seen_age_s, node: n }; }).concat(loose)
+      : peers.map((p) => ({ key: p.cms_uid, name: p.name, location: p.location, url: p.url, me: !!p.is_me, status: p.is_me ? 'online' : p.status, error: p.error, stats: p.stats || {}, trains: p.trains || [], id: p.cms_uid, version: p.version, rtt: p.rtt_ms, skew: p.skew_ms, seen: p.seen_age_s, dirRow: p })));
+    const ST = { online: ['online', 'green'], degraded: ['sync behind', 'amber'], unreachable: ['not answering', 'amber'], offline: ['offline', 'red'], removed: ['removed', 'grey'] };
+    const active = rows.filter((r) => r.status !== 'removed');
+    const online = active.filter((r) => r.status === 'online' || r.status === 'degraded').length;
+    const sum = (f) => active.reduce((t, r) => t + (Number(f(r)) || 0), 0);
+    const dsum = dir.summary || {};
+    const subsBad = ((d.replication || {}).subscriptions || []).filter((x) => !x.pid || +x.errors > 0 || +x.tables_syncing > 0);
+
+    // ---- actions ----
+    const me = rows.find((r) => r.me) || {};
+    const editSelf = () => C.formDialog({ title: `This CMS (${mine.cms_uid})`, submitLabel: 'Save',
       fields: [
         { name: 'name', label: 'Name', value: mine.name || '' },
-        { name: 'location', label: 'Location (city / control room)', value: mine.location || '' },
+        { name: 'location', label: 'Location', value: mine.location || '' },
         ...(d.clustered ? [
-          { name: 'url', label: 'Address other CMS use to reach this one (data sync)', value: (d.nodes.find((n) => n.is_me) || {}).url || '', placeholder: 'http://10.1.2.3:7080' },
-          { name: 'role', label: 'Role', type: 'select', value: (d.nodes.find((n) => n.is_me) || {}).role || 'active', options: [{ value: 'active', label: 'Active - has M-NVRs and posts connected' }, { value: 'standby', label: 'Standby - the spare (N+1), takes over when another CMS fails' }] }] : []),
+          { name: 'url', label: 'Address of this CMS', value: (me.node || {}).url || '', placeholder: 'http://10.1.2.3:7080' },
+          { name: 'role', label: 'Role', type: 'select', value: (me.node || {}).role || 'active', options: [{ value: 'active', label: 'Active' }, { value: 'standby', label: 'Standby (spare)' }] }] : []),
       ],
       submit: async (v) => { await api('/cluster/self', { method: 'PATCH', body: v }); toast('Saved'); reload(); } });
-
-    const addCms = async () => {
-      let j; try { j = await api('/cluster/join-info'); } catch (e) { toast(e.message); return; }
-      const cmd = `node scripts/cluster.js join --seed ${j.seed_url || 'http://THIS-CMS:7080'} \\\n  --seed-db "host=THIS-DB-HOST port=5432 dbname=cms user=cms_repl password=..." \\\n  --seed-admin-db "host=THIS-DB-HOST port=5432 dbname=cms user=cms password=..." \\\n  --my-db "host=NEW-DB-HOST port=5432 dbname=cms user=cms_repl password=..." \\\n  --name "New CMS" --location "City" --url http://NEW-HOST:7080`;
-      const { close } = C.dialog({ title: 'Add a CMS to the cluster', wide: true, sub: 'On the NEW computer (empty database, schema only):', body: h('div', {},
-        h('ol', { class: 'steps' },
-          h('li', {}, 'Install the CMS there and run  cluster/prepare-db.sh  on its PostgreSQL (wal_level=logical and a replication account). Do the same here if it was not done.'),
-          h('li', {}, ['Put the cluster secret in its .env as ', h('code', {}, 'CMS_CLUSTER_SECRET'), sup && j.secret ? [': ', h('code', { class: 'mono' }, j.secret), ' ', h('button', { class: 'btn sm', onclick: () => C.copyText(j.secret) }, 'Copy')] : ' (a super administrator can see it here)']),
-          h('li', {}, 'Run this on the new computer:'),
-        ),
-        h('pre', { class: 'cmd' }, cmd),
-        h('div', { class: 'muted' }, 'It gets its own node number and its own range of ids, copies everything the cluster holds, and is connected in both directions. With more than two CMS every CMS must also be linked to every other one (node scripts/cluster.js peer ...).'),
-        h('div', { class: 'foot' }, h('button', { class: 'btn', onclick: () => close() }, 'Close'))) });
-    };
-
-    const connect = (n) => C.formDialog({ title: `Receive data from ${n.name}`, submitLabel: 'Connect',
-      sub: 'Connects THIS database to the database of that CMS (one direction). The other CMS must do the same towards this one.',
-      fields: [{ name: 'host', label: 'Database host of that CMS', placeholder: '10.1.2.3' }, { name: 'port', label: 'Port', value: '5432', type: 'number' }, { name: 'dbname', label: 'Database name', value: 'cms' }, { name: 'user', label: 'Replication account', value: 'cms_repl' }, { name: 'password', label: 'Password', type: 'password' },
-        { name: 'copy_data', label: 'First copy everything it holds', type: 'select', value: 'false', options: [{ value: 'false', label: 'No - only new changes (both already hold the data)' }, { value: 'true', label: 'Yes - this database is empty' }] }],
-      submit: async (v) => { await api('/cluster/replication/subscribe', { method: 'POST', body: { ...v, copy_data: v.copy_data === 'true', node_uuid: n.node_uuid } }); toast('Connected'); reload(); } });
-
-    const removeNode = (n) => C.formDialog({ title: `Remove ${n.name} from the cluster`, danger: true, submitLabel: 'Remove',
-      sub: 'Do this for a CMS that has been retired for good. Its data stays everywhere; its M-NVRs and posts must be pointed at another CMS.', fields: [{ name: 'force', label: 'It is still online - remove anyway', type: 'select', value: 'false', options: [{ value: 'false', label: 'No (refuse if it is online)' }, { value: 'true', label: 'Yes' }] }],
+    const removeNode = (n) => C.formDialog({ title: `Remove ${n.name}`, danger: true, submitLabel: 'Remove',
+      fields: [{ name: 'force', label: 'Remove even if it is online', type: 'select', value: 'false', options: [{ value: 'false', label: 'No' }, { value: 'true', label: 'Yes' }] }],
       submit: async (v) => { await api(`/cluster/nodes/${n.node_uuid}/remove`, { method: 'POST', body: { force: v.force === 'true' } }); toast('Removed'); reload(); } });
-
-    const eventsCard = () => h('div', { class: 'card pad' }, h('h3', {}, 'What happened'), d.events.length ? h('div', { class: 'tl' }, d.events.map((e) => h('div', { class: `tev ${e.kind === 'down' ? 'bad' : e.kind === 'up' || e.kind === 'join' ? 'done' : e.kind === 'takeover' ? 'warn' : ''}` }, h('i', { class: 'td system' }, C.ic(e.kind === 'down' ? 'alert' : e.kind === 'takeover' ? 'zap' : 'check', 12)), h('div', { class: 'tb' }, h('b', {}, e.message), h('div', { class: 'muted tm' }, `${fmtTime(e.at)} - ${e.kind}`))))) : h('div', { class: 'muted' }, 'Nothing yet.'));
-    // ---- every CMS on the network, found by itself (no set-up) ----
-    const DSTAT = { online: ['online', 'green'], unreachable: ['heard, not answering', 'amber'], offline: ['OFFLINE', 'red'] };
-    const dsum = dir.summary || {};
-    const dtiles = h('div', { class: 'tiles' },
-      tile('CMS on the network', dsum.cms || 1, ''), tile('Online', dsum.online || 1, 'green'), tile('Offline', dsum.offline || 0, dsum.offline ? 'red' : ''),
-      tile('M-NVRs (online / all)', `${dsum.mnvrs_online || 0} / ${dsum.mnvrs || 0}`, ''), tile('Trains', dsum.trains || 0, ''));
-    const trainsBlock = (n) => (n.trains || []).length ? h('details', { class: 'ctrains' }, h('summary', {}, `${n.trains.length} train${n.trains.length === 1 ? '' : 's'} / group${n.trains.length === 1 ? '' : 's'}`),
-      n.trains.map((t) => h('div', { class: 'ctrain' }, h('b', {}, t.train_no ? `Train ${t.train_no}` : 'No train number'), ' ',
-        (t.units || []).map((u) => h('span', { class: `cunit ${u.online ? 'on' : ''}`, title: `${u.name} - ${u.cameras} cameras - ${u.online ? 'online' : 'offline'}` }, `M${String(u.unit_no).padStart(2, '0')} `, h('code', { class: 'mono' }, u.mnvr_uid)))))) : h('span', { class: 'muted' }, 'no M-NVR yet');
-    const dirRow = (n) => {
-      const [stText, stCls] = n.is_me ? ['this CMS', 'blue'] : DSTAT[n.status] || ['?', 'grey'];
-      const st = n.stats || {};
-      return h('tr', { class: n.status === 'offline' ? 'down' : '' },
-        h('td', {}, h('code', { class: 'mono big' }, n.cms_uid), h('div', { class: 'muted' }, `v${n.version || '?'}${n.is_me ? ` - up ${fmtUp(n.uptime_s)}` : ''}`)),
-        h('td', {}, h('strong', {}, n.name || '-'), h('div', { class: 'muted' }, n.location || 'location not set'), n.host ? h('div', { class: 'muted' }, n.host) : null),
-        h('td', {}, n.url ? h('a', { href: `${n.url}/console/`, target: '_blank', rel: 'noopener' }, n.url.replace(/^https?:\/\//, '')) : h('span', { class: 'muted' }, '-'),
-          !n.is_me ? h('div', { class: 'muted' }, n.source === 'broadcast' ? 'found by broadcast' : n.source === 'gossip' ? 'told by another CMS' : n.source === 'config' ? 'from the config file' : '') : null),
-        h('td', {}, badge(stText, stCls),
-          !n.is_me && n.status !== 'online' && n.error ? h('div', { class: 'muted' }, ({ ECONNREFUSED: 'not running, or its port is blocked', 'no answer (timed out)': 'no answer - powered off or unreachable', EHOSTUNREACH: 'computer unreachable' })[n.error] || n.error) : null,
-          !n.is_me && n.rtt_ms != null && n.status === 'online' ? h('div', { class: 'muted' }, `answers in ${n.rtt_ms} ms`) : null,
-          Math.abs(n.skew_ms || 0) > 5000 ? h('div', { class: 'warnline' }, `clock is ${Math.round(n.skew_ms / 1000)} s off`) : null),
-        h('td', { class: 'muted' }, n.is_me ? 'now' : n.seen_age_s == null ? 'never' : `${n.seen_age_s} s ago`),
-        h('td', {}, st.nvrs != null ? [`${st.nvrs_online || 0}/${st.nvrs} M-NVRs online`, h('div', { class: 'muted' }, `${st.open_alerts || 0} open alerts, ${st.open_incidents || 0} incidents`)] : '-'),
-        h('td', {}, trainsBlock(n)),
-        h('td', {}, st.disk ? [`${st.disk.free_gb} GB free`, h('div', { class: 'muted' }, `of ${st.disk.total_gb} GB`)] : '-', st.footage != null ? h('div', { class: 'muted' }, `${st.footage} recordings`) : null),
-        h('td', { class: 'nowrap' }, n.is_me ? (admin ? h('button', { class: 'btn sm', onclick: editSelf }, 'Edit') : null)
-          : [n.url ? h('a', { class: 'btn sm', href: `${n.url}/console/`, target: '_blank', rel: 'noopener' }, 'Open console') : null, ' ',
-            n.status === 'offline' && admin ? h('button', { class: 'btn sm danger', title: 'Stop listing this CMS (it comes back by itself if it is heard again)', onclick: async () => { await api(`/cluster/directory/${n.cms_uid}/forget`, { method: 'POST', body: {} }); reload(); } }, 'Forget') : null]));
+    const act = (r) => {
+      if (r.me) return admin ? [h('button', { class: 'btn sm', onclick: (e) => { e.stopPropagation(); editSelf(); } }, 'Edit')] : [];
+      const out = [];
+      if (d.clustered && admin && r.node) {
+        if (r.status === 'removed') out.push(h('button', { class: 'btn sm', onclick: async (e) => { e.stopPropagation(); await api(`/cluster/nodes/${r.node.node_uuid}/restore`, { method: 'POST', body: {} }); reload(); } }, 'Restore'));
+        else out.push(h('button', { class: 'btn sm danger', onclick: (e) => { e.stopPropagation(); removeNode(r.node); } }, 'Remove'));
+      } else if ((!d.clustered || r.loose) && admin && r.status === 'offline' && r.id) {
+        out.push(h('button', { class: 'btn sm danger', onclick: async (e) => { e.stopPropagation(); await api(`/cluster/directory/${r.id}/forget`, { method: 'POST', body: {} }); reload(); } }, 'Forget'));
+      }
+      return out;
     };
-    const autoCard = h('div', { class: 'card pad' }, h('h3', {}, 'CMS on this network'),
-      h('div', { class: 'muted mb' }, dir.enabled === false ? 'Automatic discovery is switched off (CMS_DISCOVERY in config/control-room.conf).' : `Run  bash start.sh  on another PC of the network and its CMS appears here by itself, with its own unique id. Nothing to set up. (Found by a UDP broadcast on port ${dir.port}; CMS in another network: put one of their addresses in CMS_SEED_URLS in config/control-room.conf.)`),
-      table(['CMS id', 'Name / place', 'Address', 'Status', 'Last seen', 'M-NVRs', 'Trains and M-NVR ids', 'Storage', ''], [mine, ...(dir.peers || [])].map(dirRow), 'No CMS.'));
-    const advanced = h('details', { class: 'card pad' }, h('summary', {}, h('b', {}, 'Advanced: share data between CMS (optional)')),
-      h('p', { class: 'muted' }, 'Finding each other needs nothing. To also share alerts, incidents, requests and video between CMS (N+1 take-over, every CMS plays the video of every other), the databases must be replicated. That needs PostgreSQL set-up and is done once, on the command line:'),
-      h('pre', { class: 'cmd' }, 'node scripts/cluster.js create --name "Delhi CMS" --location "Delhi" --url http://THIS-HOST:7080'),
-      h('p', { class: 'muted' }, 'Details: cluster/CLUSTER.md. A CMS that is not replicated keeps working on its own data.'));
-    const topHead = () => head('Cluster', h('button', { class: 'btn', onclick: async () => { await api('/cluster/probe', { method: 'POST', body: {} }); toast('Checked'); reload(); } }, C.ic('activity', 14), 'Check now'), admin ? h('button', { class: 'btn', onclick: editSelf }, 'Edit this CMS') : null);
-    if (!d.clustered) return h('div', {}, topHead(), dtiles, autoCard, advanced, eventsCard());
 
-    const me = d.nodes.find((n) => n.is_me);
-    const live = d.nodes.filter((n) => n.status !== 'removed');
-    const subsBad = (d.replication && d.replication.subscriptions || []).filter((s) => !s.pid || +s.errors > 0 || +s.tables_syncing > 0);
-    const tiles = h('div', { class: 'tiles' },
-      tile('CMS in the cluster', d.summary.nodes, ''),
-      tile('Online', d.summary.online, 'green'),
-      tile('Offline', d.summary.offline, d.summary.offline ? 'red' : ''),
-      tile('N+1 redundancy', d.summary.redundant ? 'Yes' : 'NO', d.summary.redundant ? 'green' : 'red', d.summary.redundant ? 'Another CMS is running that can take over' : 'Only one CMS is running: if it fails nobody takes over'),
-      tile('Data sync', subsBad.length ? `${subsBad.length} problem${subsBad.length === 1 ? '' : 's'}` : 'OK', subsBad.length ? 'amber' : 'green'));
+    // ---- header: status, search, the two hidden panels ----
+    const STATE = { ready: ['sharing data', 'green'], joining: ['joining', 'amber'], founding: ['starting cluster', 'amber'], waiting: ['waiting', 'amber'], starting: ['starting', 'amber'], standalone: ['not sharing', 'red'], off: ['sharing off', 'grey'], error: ['problem', 'red'] };
+    const stt = STATE[A.state] || [A.state || '-', 'grey'];
+    const standby = online >= 2;
 
-    const nodeRow = (n) => h('tr', { class: n.status === 'offline' ? 'down' : '' },
-      h('td', {}, h('strong', {}, n.name), n.is_me ? [' ', badge('this CMS', 'blue')] : null, h('div', { class: 'muted' }, `node ${n.node_no} - ${shortId(n.node_uuid)}`), h('div', { class: 'muted' }, n.role === 'standby' ? 'standby (spare)' : 'active')),
-      h('td', {}, n.location || h('span', { class: 'muted' }, '-'), n.url ? h('div', { class: 'muted' }, h('a', { href: `${n.url}/console/`, target: '_blank', rel: 'noopener' }, n.url)) : null),
-      h('td', {}, badge(NODE_TEXT[n.status], NODE_CLS[n.status]), n.status === 'offline' && n.error ? h('div', { class: 'muted' }, ({ ECONNREFUSED: 'not running, or its port is blocked', 'no answer (timed out)': 'no answer - powered off or unreachable', EHOSTUNREACH: 'computer unreachable', ENOTFOUND: 'address not found' })[n.error] || n.error) : null,
-        h('div', { class: 'muted' }, n.is_me ? 'this computer' : n.rtt_ms != null ? `answers in ${n.rtt_ms} ms` : 'no answer yet'),
-        Math.abs(n.skew_ms || 0) > 5000 ? h('div', { class: 'warnline' }, `clock is ${Math.round(n.skew_ms / 1000)} s off`) : null),
-      h('td', { class: 'muted' }, n.seen_age_s == null ? 'never' : `${n.seen_age_s} s ago`, h('div', {}, `v${n.version || '?'}`), h('div', {}, `up ${fmtUp((n.stats || {}).uptime_s)}`)),
-      h('td', {}, (n.stats || {}).nvrs != null ? [`${n.stats.nvrs_online}/${n.stats.nvrs} M-NVRs online`, h('div', { class: 'muted' }, 'connected to this CMS')] : '-'),
-      h('td', {}, (n.stats || {}).open_alerts != null ? [`${n.stats.open_alerts} open alerts`, h('div', { class: 'muted' }, `${n.stats.open_incidents} incidents, ${n.stats.evidence} evidence it archived`)] : '-'),
-      h('td', {}, (n.stats || {}).disk ? [`${n.stats.disk.free_gb} GB free`, h('div', { class: 'muted' }, `of ${n.stats.disk.total_gb} GB`)] : h('span', { class: 'muted' }, '-'), (n.stats || {}).footage != null ? h('div', { class: 'muted' }, `${n.stats.footage} recordings on its disk`) : null),
-      h('td', { class: 'nowrap' }, n.is_me ? (admin ? h('button', { class: 'btn sm', onclick: editSelf }, 'Edit') : null)
-        : [n.status !== 'removed' && sup ? h('button', { class: 'btn sm', onclick: () => connect(n) }, 'Connect data') : null, ' ', n.status !== 'removed' && admin ? h('button', { class: 'btn sm danger', onclick: () => removeNode(n) }, 'Remove') : null,
-          n.status === 'removed' && admin ? h('button', { class: 'btn sm', onclick: async () => { await api(`/cluster/nodes/${n.node_uuid}/restore`, { method: 'POST', body: {} }); reload(); } }, 'Restore') : null]));
+    const panel = (title, body) => h('div', { class: 'card pad', style: 'display:none' }, h('h3', {}, title), body);
+    const events = panel('History', (d.events || []).length
+      ? h('div', { class: 'tl' }, d.events.map((e) => h('div', { class: `tev ${e.kind === 'down' ? 'bad' : e.kind === 'up' || e.kind === 'join' ? 'done' : e.kind === 'takeover' ? 'warn' : ''}` },
+        h('i', { class: 'td system' }, C.ic(e.kind === 'down' ? 'alert' : e.kind === 'takeover' ? 'zap' : 'check', 12)),
+        h('div', { class: 'tb' }, h('b', {}, e.message), h('div', { class: 'muted tm' }, fmtTime(e.at))))))
+      : h('div', { class: 'muted' }, 'Nothing yet.'));
+    const subs = ((d.replication || {}).subscriptions || []);
+    const sync = panel('Sync', table(['From', 'State', 'Last message', 'Errors'],
+      subs.map((x) => h('tr', {}, h('td', {}, x.subname), h('td', {}, x.pid ? badge('running', 'green') : badge('stopped', 'red')),
+        h('td', { class: 'muted' }, x.last_msg_receipt_time ? fmtTime(x.last_msg_receipt_time) : '-'), h('td', {}, +x.errors ? badge(String(x.errors), 'red') : '0'))),
+      'Not receiving from any CMS yet.'));
+    const toggle = (label, p) => h('button', { class: 'btn', onclick: (e) => { const open = p.style.display === 'none'; [events, sync].forEach((x) => { x.style.display = 'none'; }); p.style.display = open ? '' : 'none'; e.currentTarget.parentNode.querySelectorAll('[data-panel]').forEach((b) => b.classList.remove('primary')); if (open) e.currentTarget.classList.add('primary'); }, 'data-panel': '1' }, label);
 
-    const rep = d.replication || {};
-    const repTable = h('div', {}, table(['Receives from', 'State', 'Last message', 'Tables', 'Errors'],
-      (rep.subscriptions || []).map((s) => h('tr', {}, h('td', {}, s.subname, h('div', { class: 'muted mono' }, s.conninfo)), h('td', {}, s.pid ? badge('running', 'green') : badge('NOT running', 'red')), h('td', { class: 'muted' }, s.last_msg_receipt_time ? C.ago(s.last_msg_receipt_time) : '-'), h('td', {}, +s.tables_syncing ? `${s.tables_syncing} still copying` : 'in sync'), h('td', {}, +s.errors ? badge(`${s.errors}`, 'red') : '0'))),
-      'This CMS does not receive data from any other CMS yet.'),
-      (rep.slots || []).length ? h('div', { class: 'muted mt' }, 'Sending to: ', rep.slots.map((s) => `${s.slot_name} ${s.active ? 'connected' : 'NOT connected'}, ${s.lag_bytes > 1048576 ? `${Math.round(s.lag_bytes / 1048576)} MB behind` : 'up to date'}`).join(' - ')) : null,
-      h('div', { class: 'muted mt' }, `PostgreSQL wal_level = ${rep.wal_level}${rep.wal_level !== 'logical' ? ' - must be "logical" for the CMS to share data (run cluster/prepare-db.sh and restart PostgreSQL)' : ''}. ${rep.publication ? `Sharing ${rep.publication.tables} tables.` : 'Nothing is published yet.'}`));
+    // ---- the list ----
+    const trainsOf = (r) => (r.trains || []).length
+      ? h('details', {}, h('summary', {}, `${r.trains.length} train${r.trains.length === 1 ? '' : 's'} / group${r.trains.length === 1 ? '' : 's'}`), r.trains.map((t) => h('div', { class: 'ctrain' }, h('b', {}, t.train_no ? `Train ${t.train_no}` : 'No train'), ' ',
+        (t.units || []).map((u) => h('span', { class: `cunit ${u.online ? 'on' : ''}`, title: `${u.name} - ${u.cameras} cameras` }, `M${String(u.unit_no).padStart(2, '0')} `, h('code', { class: 'mono' }, u.mnvr_uid))))))
+      : h('div', { class: 'muted' }, 'No trains');
+    const entries = rows.map((r) => {
+      let [txt, cls] = ST[r.status] || ['?', 'grey'];
+      if (r.loose && r.status === 'online') { txt = 'online, not sharing'; cls = 'amber'; }
+      const st = r.stats || {};
+      const detail = h('tr', { class: 'cdetail', style: 'display:none' }, h('td', { colspan: 7 },
+        h('div', { class: 'muted' }, [r.id, r.location, r.version ? `v${r.version}` : null, st.uptime_s != null ? `up ${fmtUp(st.uptime_s)}` : null, r.rtt != null && !r.me ? `${r.rtt} ms` : null, r.seen != null && !r.me ? `seen ${r.seen} s ago` : null].filter(Boolean).join('  ·  ')),
+        r.why ? h('div', { class: 'warnline' }, r.why) : null,
+        r.error && r.status !== 'online' ? h('div', { class: 'muted' }, ({ ECONNREFUSED: 'not running, or its port is blocked', 'no answer (timed out)': 'no answer - powered off or unreachable', EHOSTUNREACH: 'computer unreachable' })[r.error] || r.error) : null,
+        Math.abs(r.skew || 0) > 5000 ? h('div', { class: 'warnline' }, `clock is ${Math.round(r.skew / 1000)} s off`) : null,
+        trainsOf(r)));
+      const tr = h('tr', { class: r.status === 'offline' ? 'down' : '', style: 'cursor:pointer', onclick: () => { detail.style.display = detail.style.display === 'none' ? '' : 'none'; } },
+        h('td', {}, h('strong', {}, r.name || '-'), r.me ? [' ', badge('this CMS', 'blue')] : null),
+        h('td', {}, r.url ? h('a', { href: `${r.url}/console/`, target: '_blank', rel: 'noopener', onclick: (e) => e.stopPropagation() }, r.url.replace(/^https?:\/\//, '')) : '-'),
+        h('td', {}, badge(txt, cls)),
+        h('td', {}, st.nvrs != null ? `${st.nvrs_online || 0}/${st.nvrs}` : '-'),
+        h('td', {}, st.open_alerts != null ? String(st.open_alerts) : '-'),
+        h('td', {}, st.disk ? `${st.disk.free_gb} GB free` : '-'),
+        h('td', { class: 'nowrap' }, act(r)));
+      return { r, tr, detail, text: [r.name, r.location, r.url, r.id, txt].join(' ').toLowerCase() };
+    });
+    const search = h('input', { class: 'input', type: 'search', placeholder: `Search ${active.length} CMS`, style: 'max-width:260px', oninput: (e) => { const q = e.target.value.trim().toLowerCase(); entries.forEach((x) => { const show = !q || x.text.includes(q); x.tr.style.display = show ? '' : 'none'; if (!show) x.detail.style.display = 'none'; }); } });
+    const list = table(['CMS', 'Address', 'Status', 'M-NVRs', 'Alerts', 'Storage', ''], entries.flatMap((x) => [x.tr, x.detail]), 'No CMS.');
 
+    const tile = (text, n, cls) => h('div', { class: `tile static ${cls || ''}` }, h('b', {}, n), h('span', {}, text));
     return h('div', {},
-      head('Cluster', h('button', { class: 'btn', onclick: async () => { await api('/cluster/probe', { method: 'POST', body: {} }); toast('Checked'); reload(); } }, C.ic('activity', 14), 'Check now'), admin ? h('button', { class: 'btn primary', onclick: addCms }, C.ic('plus', 14), 'Add a CMS') : null),
-      h('div', { class: 'muted mb' }, `You are on ${me ? me.name : 'this CMS'}${me && me.location ? ` (${me.location})` : ''}, node ${d.self.node_no} of the cluster. Every CMS has its own range of record numbers, so a number tells which CMS made it. Video stays on the CMS that recorded it and is streamed to the others when someone plays it; archived evidence is copied to every CMS.`),
-      dtiles, autoCard,
-      tiles,
-      !d.summary.redundant ? h('div', { class: 'banner bad' }, 'Only one CMS is running. If it fails, nobody takes over its alerts and notifications. Start another CMS (or check why it is offline).') : null,
-      h('div', { class: 'card pad' }, h('h3', {}, 'CMS in the data-sync cluster'),
-        table(['CMS', 'Location / address', 'Status', 'Last heartbeat', 'M-NVRs', 'Work of this CMS', 'Storage', ''], live.concat(d.nodes.filter((n) => n.status === 'removed')).map(nodeRow), 'No CMS.')),
-      h('div', { class: 'card pad' }, h('h3', {}, 'Data sync between the databases'), repTable),
-      eventsCard());
+      head('Cluster',
+        badge(stt[0], stt[1]), ' ', badge(standby ? 'N+1' : 'no standby', standby ? 'green' : 'amber'), ' ',
+        search, ' ',
+        subsBad.length ? toggle(`Sync problem${subsBad.length === 1 ? '' : 's'} (${subsBad.length})`, sync) : null, subsBad.length ? ' ' : null, toggle('History', events)),
+      (dir.duplicates || []).length ? h('div', { class: 'card pad', style: 'border-color:#c0392b' }, h('b', {}, 'Same database on two computers'),
+        h('div', {}, `${dir.duplicates.map((x) => x.url).join(', ')} runs a CMS that uses the database of this CMS (${mine.cms_uid}), so it is the same CMS, not a second one. On that computer set DB_HOST=localhost in config/control-room.conf and run  bash start.sh  again: it then creates its own database and joins.`)) : null,
+      A.reason && A.state !== 'ready' ? h('div', { class: 'muted mb' }, A.reason) : null,
+      events, sync,
+      h('div', { class: 'tiles' },
+        tile('CMS online', `${online} / ${active.length}`, online === active.length ? 'green' : 'red'),
+        tile('M-NVRs online', `${dsum.mnvrs_online != null ? dsum.mnvrs_online : sum((r) => (r.stats || {}).nvrs_online)} / ${dsum.mnvrs != null ? dsum.mnvrs : sum((r) => (r.stats || {}).nvrs)}`, ''),
+        tile('Trains', dsum.trains != null ? dsum.trains : sum((r) => (r.trains || []).length), '')),
+      h('div', { class: 'card pad' }, list));
   };
 })();

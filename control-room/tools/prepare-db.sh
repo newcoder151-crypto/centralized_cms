@@ -21,7 +21,8 @@ run() { if [ "$DRY" = 1 ]; then echo "[dry-run] $*"; else eval "$@"; fi; }
 [ -n "$PASS" ] || PASS="$(head -c 24 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 24)"
 
 echo "1/4 server settings for logical replication"
-for kv in "wal_level='logical'" "max_wal_senders=20" "max_replication_slots=20" "max_logical_replication_workers=16" "max_worker_processes=24"; do
+CAP="${CMS_PG_PEER_CAPACITY:-256}"   # room for this many other CMS (same default as start.sh, which does all of this by itself)
+for kv in "wal_level='logical'" "max_wal_senders=$((CAP*2+8))" "max_replication_slots=$((CAP*2+8))" "max_logical_replication_workers=$((CAP*2+8))" "max_worker_processes=$((CAP*2+32))"; do
   run "$PSQL -d postgres -c \"ALTER SYSTEM SET ${kv%%=*} = ${kv#*=}\""
 done
 echo "2/4 replication account '$REPL'"

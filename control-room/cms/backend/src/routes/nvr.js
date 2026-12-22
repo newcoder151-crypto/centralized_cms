@@ -25,6 +25,7 @@ const {
   conflict,
   forbidden,
   unauthorized,
+  HttpError,
   wrap,
 } = require("../errors");
 
@@ -134,6 +135,14 @@ router.post(
           (typeof b.zone === "string" &&
             zones.find((z) => z.name === b.zone)) ||
           zones[0];
+        // The unit may already have its id on another CMS (it was enrolled there). Never make a second one: with shared data the unit is about to
+        // arrive here (the M-NVR retries in a moment); without shared data this CMS uses the id that CMS gave.
+        const known = await require("../services/mnvrIds").lookupInCluster(fp);
+        if (known) {
+          if (await require("../services/cluster").isClustered())
+            throw new HttpError(503, "this M-NVR is already known to the CMS cluster - its record is being shared with this CMS, retry in a few seconds");
+          await require("../services/mnvrIds").preassign(client, known);
+        }
         let unique = name;
         for (
           let n = 2;
@@ -171,14 +180,6 @@ router.post(
       if (e.code === "23505") u = await attempt();
       else throw e;
     } // two enrolments of one unit at once
-    if (u.how === "new" || u.how === "claimed") {
-      // a unit this CMS has not seen before may already have an id on another CMS: ask them now, so the unit is told the one id it will keep
-      try {
-        await require("../services/directory").refresh();
-        const cur = await pool.query("SELECT mnvr_uid FROM nvr_unit WHERE id = $1", [u.id]);
-        if (cur.rows[0]) u.mnvr_uid = cur.rows[0].mnvr_uid;
-      } catch (_) { /* the periodic reconcile settles it within seconds */ }
-    }
     await applyIdentity(u.id, b);
     await pool.query(
       `UPDATE nvr_unit SET last_seen = now(), health = COALESCE(health, '{}'::jsonb) || jsonb_build_object('ip', $2::text) WHERE id = $1`,

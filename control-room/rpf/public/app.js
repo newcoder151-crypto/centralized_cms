@@ -3085,7 +3085,25 @@
       return h(
         "div",
         {},
-        head("Alerts", chips),
+        head(
+          "Alerts",
+          chips,
+          S.alertState === "unacked" && Number(sum.unacked) > 0 && myPost()
+            ? btnI("check", `Acknowledge all (${sum.unacked})`, {
+                class: "btn primary",
+                onclick: async () => {
+                  if (!window.confirm(`Acknowledge all ${sum.unacked} unacknowledged alerts?`)) return;
+                  try {
+                    const r = await api("/api/alerts/ack-all", { method: "POST", body: {} });
+                    toast(`${r.acknowledged} alert${r.acknowledged === 1 ? "" : "s"} acknowledged`, "ok");
+                    refresh();
+                  } catch (ex) {
+                    toast(ex.message, "err");
+                  }
+                },
+              })
+            : null,
+        ),
         tiles,
         rows.length
           ? listWith("alerts", rows, {

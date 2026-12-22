@@ -82,9 +82,16 @@ const JOBS = [
     fn: () => require("./evidenceService").mirrorArchives(),
     label: "Cluster: keep a copy of the other CMS's archived evidence (N+1 for evidence)",
   },
+  {
+    name: "footage_mirror",
+    every: 60,
+    fn: () => require("./footageMirror").mirror(),
+    label: "Cluster: keep copies of the recordings of other CMS (N+1 for video)",
+  },
 ];
 
 async function runJob(job) {
+  if (require("./autopilot").isJoining()) return;   // a CMS that is joining the cluster does no work until it is ready
   const lockKey = Array.from(job.name).reduce(
     (a, c) => (a * 31 + c.charCodeAt(0)) | 0,
     7,

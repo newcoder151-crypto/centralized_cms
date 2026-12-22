@@ -88,6 +88,17 @@ module.exports = {
     name: str("CMS_NODE_NAME"),
     location: str("CMS_NODE_LOCATION"),
   },
+  // Several CMS that SHARE their data (services/autopilot.js builds and keeps the cluster by itself - nothing to create or join).
+  // Values come from config/control-room.conf through start.sh.
+  cluster: {
+    auto: !["off", "no", "0", "false"].includes(str("CMS_CLUSTER").toLowerCase() || "on"),
+    startDelayS: int("CMS_CLUSTER_START_DELAY_S", 20),         // after a start, wait this long for the other CMS to be heard before deciding who founds / who joins
+    // copies of every recording across the CMS: a number (2 = the CMS that recorded it + one more = N+1) or "all"
+    footageCopies: /^all$/i.test(str("CMS_FOOTAGE_COPIES")) ? Infinity : int("CMS_FOOTAGE_COPIES", 2),
+    mirrorPerTick: int("CMS_MIRROR_PER_TICK", 8),              // recordings copied from other CMS per minute
+    replUser: str("CMS_REPL_USER") || "cms_repl",               // the PostgreSQL account the other CMS read with (start.sh creates it)
+    joinTimeoutS: int("CMS_JOIN_TIMEOUT_S", 3600),             // a join that has not finished after this long is started again
+  },
   // Hosts, ports and database names are NOT defaulted here: config/control-room.conf is the one place, start.sh hands them over (see main() in server.js).
   port: process.env.PORT ? Number(process.env.PORT) : undefined,
   // If the port is taken, try the next ones (development). Off in production, or with PORT_AUTO=0.

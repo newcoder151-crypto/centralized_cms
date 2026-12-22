@@ -104,6 +104,24 @@ router.get('/:deliveryId', wrap(async (req, res) => {
   res.json({ alert, train_requests: trainReqs.rows, footage, history: history.rows });
 }));
 
+/**
+ * POST /api/alerts/ack-all - the officer acknowledges EVERY alert of the post that is still waiting, in one go (the same as pressing Acknowledge on each:
+ * the escalation clock stops, the bell is cleared, each alert gets its history line). Returns { acknowledged }.
+ */
+router.post('/ack-all', wrap(async (req, res) => {
+  if (!req.user.post_id) throw badRequest('only an officer of a post can acknowledge alerts');
+  let n = 0;
+  await withTransaction(async (client) => {
+    const { rows } = await client.query(
+      `SELECT d.id, d.alert_id, d.alert_event_time, d.post_id, d.ack_at FROM alert_delivery d
+         JOIN alert a ON a.id = d.alert_id AND a.event_time = d.alert_event_time
+        WHERE d.post_id = $1 AND d.ack_at IS NULL AND a.status IN ('routed','escalated') ORDER BY d.id FOR UPDATE OF d`, [req.user.post_id]);
+    for (const d of rows) if (await ackDelivery(client, req.user, d, (req.body && req.body.note) || 'acknowledged at RPF post (all together)')) n++;
+    if (n) await audit(client, { user: req.user, action: 'alert.ack_all', entity: 'alert_delivery', entityId: rows[0].id, details: { count: n } });
+  });
+  res.json({ acknowledged: n });
+}));
+
 /** POST /api/alerts/:deliveryId/ack - officer acknowledges the alert (stops CMS escalation clock). */
 router.post('/:deliveryId/ack', wrap(async (req, res) => {
   const id = parseId(req.params.deliveryId, 'deliveryId');

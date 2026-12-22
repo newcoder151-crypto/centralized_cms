@@ -23,15 +23,18 @@ const { HttpError } = require('../../errors');
  * (so the console can still play it: this CMS streams it from there). Null = the file should be on this CMS. Throws a clear message
  * when that other CMS is offline.
  */
-async function heldElsewhere(ownerId) {
+async function heldElsewhere(ownerId, kind = 'footage', recId = ownerId) {
   const me = await cluster.self();
   if (!me) return null;
   const owner = cluster.nodeOfId(ownerId);
   if (owner === me.node_no) return null;
   const n = await cluster.nodeByNo(owner);
+  if (n && !n.removed_at && (await cluster.isAlive(owner))) return n;
+  // the CMS that recorded it is gone or down: another CMS may hold a copy (CMS_FOOTAGE_COPIES; evidence is copied to every CMS)
+  const copy = await cluster.aliveCopyHolder(owner, kind, recId);
+  if (copy) return copy;
   if (!n || n.removed_at) throw new HttpError(404, 'the CMS that held this recording is no longer part of the cluster');
-  if (!(await cluster.isAlive(owner))) throw new HttpError(502, `This recording is on "${n.name}"${n.location ? ` (${n.location})` : ''}, which is offline right now. Try again when it is back.`);
-  return n;
+  throw new HttpError(502, `This recording is on "${n.name}"${n.location ? ` (${n.location})` : ''}, which is offline right now, and no other CMS holds a copy yet. Try again when it is back.`);
 }
 
 const FOOTAGE_LIST = `
@@ -164,7 +167,7 @@ router.post('/evidence/:id/link', wrap(async (req, res) => {
   const f = await loadFlag(req.user, parseId(req.params.id));
   let heldBy = null;
   if (f.archive_status !== 'archived' || !f.archive_path) throw badRequest('this flag has no archived clip yet');
-  if (!exists(absPath(f.archive_path))) { heldBy = await heldElsewhere(f.footage_id); if (!heldBy) throw badRequest('the archived clip is missing from the evidence store'); }
+  if (!exists(absPath(f.archive_path))) { heldBy = await heldElsewhere(f.footage_id, 'evidence', f.id); if (!heldBy) throw badRequest('the archived clip is missing from the evidence store'); }
   const purpose = req.body && req.body.purpose === 'download' ? 'download' : 'view';
   const t = jwt.sign({ k: 'evidence', id: f.id, u: req.user.id, d: purpose === 'download' }, config.jwtSecret, { expiresIn: `${config.footageLinkMinutes}m`, issuer: 'cms-media' });
   await audit(null, { user: req.user, action: `console.evidence.${purpose}`, entity: 'evidence_flag', entityId: f.id, zoneId: f.zone_id, details: { sha256: f.archive_sha256, ...(heldBy ? { held_by: heldBy.name } : {}) } });
@@ -223,7 +226,7 @@ media.get('/:kind/:id', wrap(async (req, res) => {
     // not on this CMS's disk: it is on another CMS of the cluster - stream it from there, byte for byte
     const me = await cluster.self();
     if (me && cluster.nodeOfId(holder) !== me.node_no) {
-      try { return await cluster.proxyMedia(req, res, cluster.nodeOfId(holder), p.k, id); } catch (e) { throw new HttpError(e.status || 502, e.message); }
+      try { return await cluster.proxyMediaFailover(req, res, cluster.nodeOfId(holder), p.k, id); } catch (e) { throw new HttpError(e.status || 502, e.message); }
     }
     throw notFound('file missing from the footage store');
   }
