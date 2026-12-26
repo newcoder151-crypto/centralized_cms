@@ -353,7 +353,9 @@
   // ---------- toasts, dialogs, drawer ----------
   C.toast = function toast(msg, cls) {
     const t = h("div", { class: `toast ${cls || ""}` }, msg);
-    document.getElementById("toasts").append(t);
+    const box = document.getElementById("toasts");
+    box.append(t);
+    while (box.children.length > 4) box.firstElementChild.remove();   // never cover the screen
     setTimeout(() => t.remove(), cls === "alert" ? 9000 : 4500);
   };
   C.dialog = function dialog({ title, sub, body, wide, onClose }) {
@@ -1517,12 +1519,14 @@
           /* a bad listener must not stop the stream */
         }
       });
-      clearTimeout(LIVE.debounce);
+      if (LIVE.debounce) return;                       // a reload is already due
       LIVE.debounce = setTimeout(() => {
+        LIVE.debounce = null;
+        LIVE.at = Date.now();
         C.refreshCounts();
         C.refresh({ live: true });
         C.reloadDrawer();
-      }, 80);
+      }, Math.max(80, 2000 - (Date.now() - (LIVE.at || 0))));
     });
     es.onerror = () => {
       es.close();
@@ -1540,6 +1544,7 @@
     LIVE.stopped = true;
     clearTimeout(LIVE.timer);
     clearTimeout(LIVE.debounce);
+    LIVE.debounce = null;
     if (LIVE.es) {
       LIVE.es.close();
       LIVE.es = null;

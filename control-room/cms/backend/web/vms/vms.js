@@ -73,6 +73,10 @@
     location.hash = `unit=${unit.nvr_id}`;
     renderList(); renderMain();
     const id = unit.nvr_id;
+    if (unit.remote_url && !unit.vms_online) {      // handled by another CMS: nothing to ask this one
+      S.detail = { ...unit, remote: true, d: null }; renderMain();
+      return;
+    }
     try {
       const d = await api(`/units/${id}`);
       if (S.selected !== id) return;
@@ -102,7 +106,7 @@
     const sel = S.selected === u.nvr_id;
     const row = h("button", { class: `vunit${sel ? " sel" : ""}`, onclick: () => select(u) },
       dotFor(u), h("span", { class: "t1" }, `M-NVR ${u.unit_no}${u.name ? ` \u00B7 ${u.name}` : ""}`), h("span", { class: "r1" }, `${u.cameras} cam`),
-      h("span", { class: "t2" }, `${u.mnvr_uid || ""}${u.zone_name ? ` \u00B7 ${u.zone_name}` : ""} \u00B7 ${u.online ? "online" : `seen ${ago(u.last_seen)}`}`));
+      h("span", { class: "t2" }, `${u.remote_cms ? `on ${u.remote_cms} \u00B7 ` : ""}${u.mnvr_uid || ""}${u.zone_name ? ` \u00B7 ${u.zone_name}` : ""} \u00B7 ${u.online ? "online" : `seen ${ago(u.last_seen)}`}`));
     if (!sel || !(u.camera_list || []).length) return row;
     const cams = h("div", { class: "vcamlist" }, u.camera_list.map((c) =>
       h("button", { class: `vcamrow${S.camera === c.camera_no ? " sel" : ""}${c.active ? "" : " off"}`, title: `${c.name}${c.mount_position ? ` - ${c.mount_position}` : ""}${c.active ? "" : " (inactive)"}`, onclick: () => pickCamera(c) },
@@ -122,7 +126,7 @@
           h("span", { class: `pill${t.units_online ? " green" : ""}` }, `${t.units_online}/${t.units_total} online`)),
         open ? t.units.map(unitBlock) : null);
     });
-    put(box, sum, rows.length ? rows : h("div", { class: "vsum" }, "Nothing matches."));
+    put(box, sum, rows.length ? rows : h("div", { class: "vsum" }, S.query.trim() ? "Nothing matches." : "No M-NVR has connected yet. On the train PC run: bash start.sh --cms <address of this PC> (once). It then appears here by itself."));
   }
 
   const empty = (icon, text) => h("div", { class: "vempty" }, h("div", { class: "big" }, icon), h("p", {}, text));
@@ -134,7 +138,7 @@
     const d = S.detail;
     put(head, !S.selected ? [] : !d ? [h("span", { class: "muted" }, "Opening...")] : [
       h("b", {}, `Train ${d.train_no || "-"} \u00B7 M-NVR ${d.unit_no}`),
-      h("span", { class: "muted" }, `${d.name}${d.mnvr_uid ? ` \u00B7 ${d.mnvr_uid}` : ""}${d.zone_name ? ` \u00B7 ${d.zone_name}` : ""}`),
+      h("span", { class: "muted" }, `${d.name || ""}${d.mnvr_uid ? ` \u00B7 ${d.mnvr_uid}` : ""}${d.zone_name ? ` \u00B7 ${d.zone_name}` : ""}`),
       h("span", { class: "grow" }),
       d.read_only ? h("span", { class: "pill", title: "VMS_USER_READONLY in config/control-room.conf" }, "read-only") : null,
       h("span", { class: `pill ${d.vms_online ? "green" : d.online ? "amber" : ""}` }, d.vms_online ? "live" : d.online ? "channel closed" : "offline")]);
@@ -143,6 +147,11 @@
     let key, node;
     if (!S.selected) { key = "none"; node = () => empty("\u25A3", "Choose an M-NVR on the left to open its VMS."); }
     else if (S.frameUrl && d && d.vms_online) { key = `frame:${S.frameUrl}`; node = () => h("iframe", { class: "vframe", src: S.frameUrl, title: `VMS of M-NVR ${d.unit_no}`, allow: "fullscreen; autoplay", allowfullscreen: "allowfullscreen" }); }
+    else if (d && d.remote) {
+      key = `remote:${d.mnvr_uid}`;
+      node = () => h("div", { class: "vempty" }, h("p", {}, `This M-NVR is connected to the CMS "${d.remote_cms}".`),
+        h("a", { class: "btn primary", href: d.remote_url, target: "_blank", rel: "noopener" }, `Open ${d.remote_cms} and sign in to view it`));
+    }
     else if (!d) { key = "loading"; node = () => empty("\u2026", "Opening the VMS..."); }
     else { key = `msg:${S.msg || d.reason}`; node = () => empty("\u25CB", S.msg || d.reason || "This M-NVR's VMS cannot be opened right now."); }
     if (key !== S.bodyKey) { S.bodyKey = key; put(body, node()); }
@@ -172,12 +181,13 @@
     try { me = await api("/me"); } catch (_) { return; }
     renderApp();
     await search();
-    const m = /unit=(\d+)/.exec(location.hash);
-    if (m) { const u = allUnits().find((x) => x.nvr_id === Number(m[1])); if (u) { S.open.add(tkey({ train_no: u.train_no })); select(u); } }
+    const m = /unit=([^&]+)/.exec(location.hash);
+    if (m) { const u = allUnits().find((x) => String(x.nvr_id) === decodeURIComponent(m[1])); if (u) { S.open.add(tkey({ train_no: u.train_no })); select(u); } }
     // keep the status dots and the camera list honest while the page is open (a train goes in and out of coverage)
     setInterval(async () => {
       try {
         const r = await api(trainsPath());
+        if (r.units <= 12) r.trains.filter((t) => !S.trains.some((o) => tkey(o) === tkey(t))).forEach((t) => S.open.add(tkey(t)));
         S.trains = r.trains; S.units = r.units; S.truncated = r.truncated; renderList();
       } catch (_) { /* next tick */ }
     }, 20000);

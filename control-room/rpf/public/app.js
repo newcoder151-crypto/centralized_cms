@@ -887,14 +887,14 @@
       type: "password",
       autocomplete: "new-password",
       required: true,
-      minlength: 8,
+      minlength: 10,
     });
     const pass2 = h("input", {
       name: "password2",
       type: "password",
       autocomplete: "new-password",
       required: true,
-      minlength: 8,
+      minlength: 10,
     });
     const authU = setup.registered
       ? h("input", {
@@ -944,7 +944,7 @@
         "Username (your sign-in name: letters, digits, dot, dash)",
       ),
       user,
-      h("label", {}, "Password (at least 8 characters)"),
+      h("label", {}, "Password (10+ characters: upper, lower, digit, symbol)"),
       pass,
       h("label", {}, "Repeat password"),
       pass2,
@@ -6731,6 +6731,14 @@
     liveStart();
   }
 
-  if (S.token) start();
+  // the portal links here with ?register or ?signin: show that screen (the parameter is removed, so a reload behaves normally)
+  const asked = new URLSearchParams(location.search);
+  const wanted = asked.has("register") ? "register" : asked.has("signin") ? "signin" : null;
+  if (wanted) {
+    history.replaceState(null, "", location.pathname);
+    clearToken();
+    S.token = null;
+    renderLogin(undefined, wanted);
+  } else if (S.token) start();
   else renderLogin();
 })();

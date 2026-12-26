@@ -14,7 +14,21 @@ const { badRequest, notFound, conflict, wrap } = require('../../errors');
  */
 const router = express.Router();
 
-router.get('/cluster', wrap(async (req, res) => { res.json({ ...(await cluster.overview()), directory: await directory.overview(), auto: require('../../services/autopilot').statusInfo(), copies: String(require('../../config').cluster.footageCopies) }); }));
+/** One entry per PC: entries that an earlier installation left at the same address are not shown. */
+function tidy(data, dir) {
+  const norm = (u) => String(u || '').replace(/\/+$/, '');
+  const gone = (data.nodes || []).filter((n) => n.status === 'removed');
+  dir.peers = dir.peers.filter((p) => !gone.some((n) => String(n.node_uuid) === String(p.cms_uuid)));
+  data.nodes = (data.nodes || []).filter((n) => {
+    if (n.status === 'removed') return false;
+    if (n.is_me || n.status === 'online' || n.status === 'degraded') return true;
+    if (dir.peers.some((p) => norm(p.url) === norm(n.url) && p.cms_uuid && String(p.cms_uuid) !== String(n.node_uuid))) return false;
+    return !data.nodes.some((o) => o !== n && norm(o.url) === norm(n.url) && o.node_no > n.node_no);
+  });
+  return data;
+}
+
+router.get('/cluster', wrap(async (req, res) => { const dir = await directory.overview(); res.json({ ...tidy(await cluster.overview(), dir), build: require('../../services/autopilot').BUILD, directory: dir, auto: require('../../services/autopilot').statusInfo(), copies: String(require('../../config').cluster.footageCopies) }); }));
 
 /** Rename / relocate THIS CMS. Works with or without a replication cluster (the name lives in cms_identity; a clustered CMS also updates its registry row). */
 router.patch('/cluster/self', requireAdmin, wrap(async (req, res) => {
@@ -35,10 +49,34 @@ router.patch('/cluster/self', requireAdmin, wrap(async (req, res) => {
   res.json({ ok: true });
 }));
 
+/** "Add CMS": type the other PC's address; it then shares this CMS's data and its own records are added to it. */
+router.post('/cluster/add', requireSuper, wrap(async (req, res) => {
+  const b = req.body || {};
+  let out;
+  try { out = await require('../../services/addCms').add({ address: b.address }); } catch (e) {
+    if (e.status) throw e;
+    console.warn('add CMS:', e.stack || e.message);
+    throw conflict(`could not add it: ${e.message}`);
+  }
+  await audit(null, { user: req.user, action: 'cluster.add', entity: 'cms_directory', entityId: 0, details: { address: String(b.address || '').slice(0, 200), result: out.status } });
+  res.json(out);
+}));
+
+/** "Remove": any other CMS of the list, online or not. */
+router.post('/cluster/remove', requireSuper, wrap(async (req, res) => {
+  const b = req.body || {};
+  const out = await require('../../services/addCms').remove({ uuid: b.uuid ? String(b.uuid) : null, uid: b.uid ? String(b.uid) : null, url: b.url ? String(b.url) : null });
+  await audit(null, { user: req.user, action: 'cluster.remove', entity: 'cms_directory', entityId: 0, details: { url: String(b.url || ''), told: out.told } });
+  await cluster.event('remove', null, `${String(b.name || b.url || 'a CMS').slice(0, 80)} was removed by ${req.user.username}`);
+  res.json(out);
+}));
+
 /** Stop listing a CMS that is gone for good (only an offline one). It comes back by itself if it is ever heard again. */
 router.post('/cluster/directory/:uid/forget', requireAdmin, wrap(async (req, res) => {
   const uid = String(req.params.uid);
   if (!/^CMS-[0-9A-F]{6}$/.test(uid)) throw badRequest('not a CMS id');
+  const row = (await pool.query(`SELECT url FROM cms_directory WHERE cms_uid = $1`, [uid])).rows[0];
+  if (row && row.url) require('../../services/addCms').forgetUrl(row.url);
   if (!(await directory.forget(uid))) throw conflict('that CMS is online (or not in the list)');
   await withTransaction(async (c) => { await audit(c, { user: req.user, action: 'cluster.forget', entity: 'cms_directory', entityId: 0, details: { cms_uid: uid } }); });
   res.json({ ok: true });

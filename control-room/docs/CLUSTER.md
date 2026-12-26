@@ -20,6 +20,12 @@ account `cms_repl` (its password is derived from `CMS_CLUSTER_KEY`), lets `CMS_P
 firewall (ufw). **`CMS_CLUSTER_KEY` must be the same on every CMS and must be changed from the example value**: it signs the requests between
 the CMS and protects the data sharing.
 
+## Already started apart?
+* Two CMS that each founded their own cluster while they could not see each other are joined automatically, as long as one of them holds no
+  M-NVRs / alerts / incidents / footage. Its posts and accounts are added to the other one.
+* A CMS that holds records of its own joins by itself too: they are added to the shared data (a copy is also saved in `cms/data/`). It keeps its id and database.
+* PC clocks do not need to agree for the CMS to find each other. Keep them roughly right anyway: event times and "last seen" use them.
+
 ## Rules
 * A new CMS must start with an **empty** database. Its set-up data (zones, posts, users) is replaced by the cluster's. A CMS that already holds data
   (M-NVRs, alerts, ...) is **not** merged into a running cluster; the Cluster tab says so. If none is in a cluster yet, the one with data founds it.

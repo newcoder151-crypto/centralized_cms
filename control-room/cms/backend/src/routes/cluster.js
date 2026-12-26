@@ -78,13 +78,14 @@ internal.get('/media-by-path', wrap(async (req, res) => {
 
 internal.get('/info', wrap(async (req, res) => {
   const a = (await pool.query(`SELECT min(event_time) AS first, max(event_time) AS last FROM alert`)).rows[0];
-  const g = (await pool.query(`SELECT min(recorded_at) AS first, max(recorded_at) AS last FROM gps_point`).catch(() => ({ rows: [{}] }))).rows[0];
+  const g = (await pool.query(`SELECT min(ts) AS first, max(ts) AS last FROM gps_point`).catch(() => ({ rows: [{}] }))).rows[0];
   const me = await cluster.self();
   res.json({ cluster_id: me ? me.cluster_id : null, alert_first: a.first, alert_last: a.last, gps_first: g.first, gps_last: g.last, db: cluster.dbEndpoint() });
 }));
 
 internal.post('/join', express.json(), wrap(async (req, res) => {
   const { name, location, url, node_uuid, db } = req.body || {};
+  if (require('../services/addCms').isRemoved({ uuid: node_uuid })) return res.status(409).json({ error: 'this CMS was removed by an administrator: add it again with "Add CMS"' });
   if (!name || !node_uuid) throw badRequest('name and node_uuid are required');
   try {
     res.json(await cluster.allocateNode({ name: String(name).slice(0, 80), location: location && String(location).slice(0, 120), url: url && String(url).slice(0, 200), node_uuid, db }, { hop: !!req.get('x-cluster-hop') }));
@@ -93,6 +94,18 @@ internal.post('/join', express.json(), wrap(async (req, res) => {
 
 const autopilot = require('../services/autopilot');
 internal.post('/join-done', express.json(), wrap(async (req, res) => { cluster.joinDone((req.body || {}).node_uuid); res.json({ ok: true }); }));
+internal.post('/adopt', express.json(), wrap(async (req, res) => {
+  const b = req.body || {};
+  const address = String(req.socket.remoteAddress || '').replace(/^::ffff:/, '');       // the CMS that asks is the one to join
+  try { res.json(await require('../services/addCms').adopt({ address, port: b.port, url: b.url })); } catch (e) {
+    console.warn('add CMS:', e.message);                                               // say why, instead of "internal server error"
+    res.status(e.status || 409).json({ error: e.status ? e.message : `the added CMS failed: ${e.message}` });
+  }
+}));
+internal.post('/leave', express.json(), wrap(async (req, res) => {          // "Remove" was pressed for this CMS on another one
+  require('../services/addCms').markSelfRemoved();
+  res.json({ ok: true });
+}));
 internal.get('/wal-lsn', wrap(async (req, res) => { res.json(await autopilot.walLsn()); }));
 internal.get('/applied', wrap(async (req, res) => { res.json(await autopilot.appliedFrom(Number(req.query.origin))); }));
 internal.get('/mesh-status', wrap(async (req, res) => { res.json(await autopilot.meshStatus(Number(req.query.from))); }));

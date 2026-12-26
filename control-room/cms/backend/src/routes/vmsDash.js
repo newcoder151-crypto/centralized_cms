@@ -17,6 +17,7 @@ const config = require("../config");
 const settings = require("../services/settings");
 const tunnel = require("../services/tunnel");
 const vmsProxy = require("../services/vmsProxy");
+const directory = require("../services/directory");
 const { audit } = require("../services/audit");
 const { requireVms, requireVmsAdmin, vmsZoneScope, canSeeVmsZone } = require("../middleware/vmsAuth");
 const { parseId, where, mnvrFilter } = require("../services/util");
@@ -38,6 +39,26 @@ router.get("/me", (req, res) => {
     vms: { enabled: vmsProxy.enabled(), ports: vmsProxy.portCount(), idle_minutes: config.vms.idleMinutes },
   });
 });
+
+/** Every M-NVR the other CMS that answer say they hold (their signed hello, kept in cms_directory). */
+async function otherCms() {
+  const { rows } = await pool.query(`SELECT cms_uid, name, url, trains FROM cms_directory WHERE reachable AND forgotten_at IS NULL AND url IS NOT NULL AND last_ok_at > now() - interval '45 seconds'`);
+  const out = [];
+  for (const p of rows) {
+    if (!/^https?:\/\//.test(p.url)) continue;
+    for (const t of p.trains || []) for (const unit of t.units || []) if (unit && unit.mnvr_uid) out.push({ cms: { url: p.url, name: p.name || p.cms_uid }, train_no: t.train_no, unit });
+  }
+  return out;
+}
+/** The dashboard's search, applied to a unit of another CMS (camera names are not sent between CMS, so a camera search lists local units only). */
+function matches({ train_no, unit }, q, train, mnvr, camera) {
+  if (camera) return false;
+  const has = (v, part) => String(v || "").toLowerCase().includes(part.toLowerCase());
+  if (train && !has(train_no, train)) return false;
+  const isNo = (part) => { const m = /^[a-z]?[\s-]*0*(\d{1,9})$/i.exec(part); return !!m && Number(m[1]) === Number(unit.unit_no); };
+  if (mnvr && !(has(unit.mnvr_uid, mnvr) || has(unit.name, mnvr) || isNo(mnvr))) return false;
+  return !q || has(train_no, q) || has(unit.name, q) || has(unit.mnvr_uid, q) || isNo(q);
+}
 
 async function whyOffline(n, online) {
   if (online) return null;
@@ -86,6 +107,7 @@ router.get("/trains", wrap(async (req, res) => {
   for (const c of cams) { if (!byUnit.has(c.nvr_id)) byUnit.set(c.nvr_id, []); byUnit.get(c.nvr_id).push(c); }
 
   const trains = new Map();
+  const remote = await otherCms();
   for (const r of rows) {
     const key = r.train_no ? r.train_no.trim().toLowerCase() : "";
     if (!trains.has(key)) trains.set(key, { train_no: r.train_no ? r.train_no.trim() : null, units: [] });
@@ -98,6 +120,26 @@ router.get("/trains", wrap(async (req, res) => {
       vms_open: vmsProxy.status(r.id).open,
       cameras: cameras.filter((c) => c.active).length, camera_list: cameras,
     });
+    // the unit's remote-access channel is open to another CMS: its VMS is opened there
+    const there = !tunnel.isOnline(r.id) && remote.find((x) => x.unit.mnvr_uid === r.mnvr_uid && x.unit.vms);
+    if (there) Object.assign(trains.get(key).units.at(-1), { remote_url: there.cms.url, remote_cms: there.cms.name });
+  }
+  // M-NVRs that only another CMS knows (the data is not shared, or not yet): they are listed too. Only for users who see every zone.
+  let extra = 0;
+  if (req.user.role === "super_admin" || req.user.zone_id == null) {
+    const known = new Set((await pool.query(`SELECT mnvr_uid, cert_fingerprint FROM nvr_unit`)).rows.flatMap((r) => [r.mnvr_uid, directory.fpTag(r.cert_fingerprint)]));
+    const listed = new Set();
+    for (const { cms, train_no, unit } of remote) {
+      if (known.has(unit.mnvr_uid) || (unit.fp && known.has(unit.fp)) || listed.has(unit.mnvr_uid)) continue;
+      if (!matches({ train_no, unit }, q, train, clean(req.query.mnvr), camera)) continue;
+      listed.add(unit.mnvr_uid); extra++;
+      const key = train_no ? String(train_no).trim().toLowerCase() : "";
+      if (!trains.has(key)) trains.set(key, { train_no: train_no ? String(train_no).trim() : null, units: [] });
+      trains.get(key).units.push({
+        nvr_id: `r:${unit.mnvr_uid}`, mnvr_uid: unit.mnvr_uid, name: unit.name, unit_no: Number(unit.unit_no), online: !!unit.online,
+        vms_online: false, cameras: Number(unit.cameras) || 0, camera_list: [], remote_url: cms.url, remote_cms: cms.name,
+      });
+    }
   }
   const out = [...trains.values()].map((t) => ({
     ...t,
@@ -105,7 +147,7 @@ router.get("/trains", wrap(async (req, res) => {
     units_online: t.units.filter((u) => u.online).length,
     cameras_total: t.units.reduce((a, u) => a + u.cameras, 0),
   }));
-  res.json({ trains: out, units: rows.length, truncated: rows.length >= 600 });
+  res.json({ trains: out, units: rows.length + extra, truncated: rows.length >= 600 });
 }));
 
 async function loadUnit(req, id) {

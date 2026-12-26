@@ -6,6 +6,7 @@
 #   bash start.sh stop | restart | status | logs [cms|rpf]
 #   bash start.sh allow-train      asks which train PC / network may connect to this PC's database (or:  allow-train <ip|network/bits>)
 #   bash start.sh choose-ip        choose which of this PC's addresses the train uses to reach it (asked on first start)
+#   bash start.sh check-peers      which CMS of config/cms-peers.conf are connected, and why not
 #   bash start.sh trains           which trains have connected and when they last reported
 #   bash start.sh reset-passwords  set every CMS + RPF account to Admin@123
 #   bash start.sh diagnose-footage | check-footage
@@ -37,13 +38,29 @@ CFG_CMS_PORT="$(cfg_need CMS_PORT)"; CFG_RPF_PORT="$(cfg_need RPF_PORT)"; CFG_LO
 # several CMS finding each other (config/control-room.conf; an environment variable of the same name wins for this run). Exported: CMS + RPF read them.
 export_cluster_conf() {
   local k v
-  for k in CMS_DISCOVERY CMS_DISCOVERY_PORT CMS_CLUSTER_KEY CMS_DISCOVERY_BROADCAST CMS_SEED_URLS CMS_NODE_NAME CMS_NODE_LOCATION CMS_CLUSTER CMS_FOOTAGE_COPIES CMS_PEER_NETWORKS CMS_PG_PEER_CAPACITY CMS_PG_MAX_SLOT_WAL_MB CMS_CLUSTER_START_DELAY_S CMS_MIRROR_PER_TICK CMS_REPL_USER EVIDENCE_COPY EVIDENCE_LOCK_FILES EVIDENCE_IMMUTABLE EVIDENCE_AUDIT_MINUTES EVIDENCE_AUDIT_BUDGET_MB EVIDENCE_TRASH_DAYS; do
+  for k in CMS_DISCOVERY CMS_DISCOVERY_SCAN CMS_DISCOVERY_PORT CMS_CLUSTER_KEY CMS_DISCOVERY_BROADCAST CMS_SEED_URLS CMS_NODE_NAME CMS_NODE_LOCATION CMS_CLUSTER CMS_FOOTAGE_COPIES CMS_PEER_NETWORKS CMS_PG_PEER_CAPACITY CMS_PG_MAX_SLOT_WAL_MB CMS_CLUSTER_START_DELAY_S CMS_MIRROR_PER_TICK CMS_REPL_USER EVIDENCE_COPY EVIDENCE_LOCK_FILES EVIDENCE_IMMUTABLE EVIDENCE_AUDIT_MINUTES EVIDENCE_AUDIT_BUDGET_MB EVIDENCE_TRASH_DAYS; do
     v="${!k:-}"; [[ -n "$v" ]] || v="$(cfg "$k")"
     export "$k=$v"
   done
   CFG_DISCOVERY_PORT="$CMS_DISCOVERY_PORT"
 }
 export_cluster_conf
+# config/cms-peers.conf -> CMS_PEERS (URLs for the backend) and PEER_HOSTS (to open the database and firewall for exactly these PCs)
+PEERS_FILE="$ROOT/config/cms-peers.conf"
+load_peers() {
+  local line host port ip urls=()
+  PEER_HOSTS=()
+  [[ -f "$PEERS_FILE" ]] || return 0
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%%#*}"; line="${line//[$' \t\r']/}"; line="${line#*://}"; line="${line%%/*}"
+    [[ -n "$line" ]] || continue
+    host="${line%%:*}"; port="$CFG_CMS_PORT"; [[ "$line" == *:* ]] && port="${line##*:}"
+    ip="$(getent ahostsv4 "$host" 2>/dev/null | awk 'NR==1{print $1}')"; ip="${ip:-$host}"
+    urls+=("http://$ip:$port"); PEER_HOSTS+=("$ip")
+  done < "$PEERS_FILE"
+  CMS_PEERS="$(IFS=,; echo "${urls[*]}")"; export CMS_PEERS
+}
+load_peers
 CFG_PREFERRED_PREFIX="${PREFERRED_NETWORK_PREFIX:-$(cfg PREFERRED_NETWORK_PREFIX)}"; CFG_SKIP_PREFIXES="${SKIP_NETWORK_PREFIXES:-$(cfg SKIP_NETWORK_PREFIXES)}"
 
 # ---- offline bundle (config/control-room.conf: OFFLINE_*): Node.js + npm, npm packages and the Ubuntu .deb files travel with this folder ----
@@ -371,6 +388,27 @@ own_network() { # the network (address/bits) of this PC's chosen address
   echo "$own"
 }
 
+# The other CMS PCs are often in a neighbouring network (another /24 behind the same router): "auto" therefore opens the database and firewall for
+# the wider block around each of this PC's networks, CMS_PEER_PREFIX bits (control-room.conf; 24 = only this PC's own networks).
+widen() {
+  local bits="${CMS_PEER_PREFIX:-$(cfg CMS_PEER_PREFIX)}"
+  python3 -c 'import ipaddress,sys
+b=int(sys.argv[1])
+out=set()
+for n in sys.argv[2:]:
+    n=ipaddress.ip_network(n,strict=False)
+    out.add(str(n.supernet(new_prefix=b) if n.prefixlen>b else n))
+print(" ".join(sorted(out)))' "${bits:-16}" "$@"
+}
+
+# every LAN this PC is in (not loopback / docker / virtual bridges): the other CMS may be on any of them, not only on the chosen address's network
+lan_networks() {
+  local nets
+  nets="$(ip -o -4 addr show scope global 2>/dev/null | awk '$2 !~ /^(docker|br-|veth|virbr|lxc|lxd|cni|tun|tap)/ {print $4}' \
+    | python3 -c 'import ipaddress,sys;print(" ".join(sorted({str(ipaddress.ip_interface(l.strip()).network) for l in sys.stdin if l.strip()})))' 2>/dev/null)"
+  [[ -n "$nets" ]] && echo "$nets" || own_network
+}
+
 # allow_network <ip|address/bits> - idempotent; says nothing when everything is already in place
 allow_network() {
   local ip="$1"
@@ -461,10 +499,26 @@ _args=(); while [[ $# -gt 0 ]]; do if [[ "$1" == "--ip" ]]; then shift; [[ -n "$
 set -- ${_args[@]+"${_args[@]}"}
 
 CMD="start"; DEMO=0; ARG=""
-for a in "$@"; do case "$a" in start|stop|status|logs|restart|reset-passwords|check-footage|diagnose-footage|allow-train|trains|choose-ip) CMD="$a";; --demo-data) DEMO=1;; *) ARG="$a";; esac; done
+for a in "$@"; do case "$a" in start|stop|status|logs|restart|reset-passwords|check-footage|diagnose-footage|allow-train|trains|choose-ip|check-peers|recover-posts|resync) CMD="$a";; --demo-data) DEMO=1;; *) ARG="$a";; esac; done
 
 do_stop() {
   say "stopping CMS + RPF"; (cd "$RPFD" && bash scripts/start.sh stop >/dev/null 2>&1) || true
+  stop_leftover
+}
+# A CMS that survived the stop (started with sudo, or from another copy of this folder) would keep running the OLD program behind the new web page.
+stop_leftover() {
+  local port="$CFG_CMS_PORT" PS="" pid i
+  busy() { (exec 3<>"/dev/tcp/$CFG_LOOPBACK_HOST/$port") 2>/dev/null; }
+  busy || return 0
+  [[ $EUID -ne 0 ]] && PS="sudo"
+  for i in TERM KILL; do
+    for pid in $($PS ss -ltnpH "sport = :$port" 2>/dev/null | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u); do
+      tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -q 'src/hub.js' || continue
+      warn "an earlier CMS is still running (pid $pid) - stopping it"; $PS kill "-$i" "$pid" 2>/dev/null || true
+    done
+    sleep 3; busy || return 0
+  done
+  die "port $port is still in use, so the new CMS cannot start. See which program it is:  sudo ss -ltnp 'sport = :$port'  - stop it, then start again"
 }
 
 cms_uid_line() {
@@ -540,8 +594,12 @@ cluster_pg_roles() {
   pg_su_db "$n" "GRANT SELECT ON ALL TABLES IN SCHEMA public TO $ru; ALTER DEFAULT PRIVILEGES FOR ROLE \"$u\" IN SCHEMA public GRANT SELECT ON TABLES TO $ru" >/dev/null
   # the network the other CMS PCs are in
   local want="${CMS_PEER_NETWORKS:-auto}" nets net
+  local peer
+  for peer in ${PEER_HOSTS[@]+"${PEER_HOSTS[@]}"}; do
+    [[ " $(hostname -I 2>/dev/null) " == *" $peer "* ]] || ( allow_peer_network "$peer" "$ru" "$n" ) || warn "could not open $peer for data sharing"
+  done
   [[ "$want" == "none" ]] && return 0
-  nets="$want"; if [[ "$want" == "auto" ]]; then nets="$(own_network)"; [[ -n "$nets" ]] || { warn "could not work out this PC's network: set CMS_PEER_NETWORKS in $CFG"; return 0; }; fi
+  nets="$want"; if [[ "$want" == "auto" ]]; then nets="$(widen $(lan_networks))"; [[ -n "$nets" ]] || { warn "could not work out this PC's network: set CMS_PEER_NETWORKS in $CFG"; return 0; }; fi
   for net in $nets; do ( allow_peer_network "$net" "$ru" "$n" ) || warn "could not open $net for the other CMS"; done
 }
 allow_peer_network() {
@@ -549,8 +607,11 @@ allow_peer_network() {
   [[ "$net" =~ ^[0-9a-fA-F:.]+(/[0-9]+)?$ ]] || { warn "not a network: $net"; return 1; }
   [[ "$net" == */* ]] || { [[ "$net" == *:* ]] && net="$net/128" || net="$net/32"; }
   local hba; hba="$(pg_su "SHOW hba_file")"; [[ -n "$hba" ]] || return 1
-  if ! $PS grep -qE "^host[[:space:]]+$n[[:space:]]+$ru[[:space:]]+${net//\//\\/}[[:space:]]" "$hba" 2>/dev/null; then
-    printf '\n# IPVSS CMS cluster (added by start.sh)\nhost    %s    %s    %s    scram-sha-256\n' "$n" "$ru" "$net" | $PS tee -a "$hba" >/dev/null || return 1
+  # The FIRST matching line of pg_hba.conf wins: ours must come before every other rule. An earlier, more open rule would let the other CMS in
+  # without a password, and PostgreSQL then refuses the data link ("password is required").
+  local rule="host    $n    $ru    $net    scram-sha-256"
+  if ! $PS awk -v d="$n" -v u="$ru" -v a="$net" '/^[[:space:]]*(#|$)/{next} $3!=u{exit} $2==d && $4==a && $5=="scram-sha-256"{f=1} END{exit !f}' "$hba" 2>/dev/null; then
+    $PS sed -i "1i $rule" "$hba" || return 1
     pg_su "SELECT pg_reload_conf()" >/dev/null; say "CMS cluster: $net may read this database for data sharing (account $ru)"
   fi
   local fw="${MANAGE_FIREWALL:-$(cfg MANAGE_FIREWALL)}"; fw="${fw:-auto}"
@@ -559,6 +620,62 @@ allow_peer_network() {
     [[ -n "${CFG_DISCOVERY_PORT:-}" ]] && $PS ufw allow from "$net" to any port "$CFG_DISCOVERY_PORT" proto udp >/dev/null 2>&1 || true
   fi
   return 0
+}
+
+# bash start.sh resync : for a standby whose database will not take the main CMS's data. It is backed up, rebuilt from scratch with this version's
+# tables, and filled again from the main CMS (first line of config/cms-peers.conf). The CMS keeps its identity, posts and accounts.
+do_resync() {
+  own_database_guard
+  cluster_on || die "CMS_CLUSTER is off in $CFG"
+  cluster_local_db || die "the database is not on this PC"
+  local u n pw main rp ts dump ident s
+  main="${PEER_HOSTS[0]:-}"
+  [[ -n "$main" ]] || die "put the address of the MAIN CMS on the first line of config/cms-peers.conf"
+  [[ " $(hostname -I 2>/dev/null) " == *" $main "* ]] && die "this PC is the main CMS (first line of cms-peers.conf). Run resync on the OTHER PC"
+  u="$(envget "$RPFD/.env" DB_USER)"; u="${u:-$CFG_DB_USER}"; n="$(envget "$RPFD/.env" DB_NAME)"; n="${n:-$CFG_DB_NAME}"; pw="$(envget "$RPFD/.env" DB_PASSWORD)"
+  rp="$(printf 'ipvss-repl|%s' "$CMS_CLUSTER_KEY" | sha256sum | cut -c1-32)"
+  PGPASSWORD="$rp" psql -h "$main" -p "$CFG_DB_PORT" -U "${CMS_REPL_USER:-cms_repl}" -d "$n" -tAc 'SELECT 1' >/dev/null \
+    || die "cannot read the database of the main CMS $main - is it running, with the same CMS_CLUSTER_KEY? Nothing changed"
+  do_stop
+  ensure_postgres
+  ts="$(date +%Y%m%d-%H%M%S)"; mkdir -p "$ROOT/data"; dump="$ROOT/data/backup-before-resync-$ts.dump"; ident="$ROOT/data/identity-$ts.sql"
+  PGPASSWORD="$pw" pg_dump -h "$CFG_DB_HOST" -p "$CFG_DB_PORT" -U "$u" -Fc -f "$dump" "$n" || die "the backup failed - nothing changed"
+  PGPASSWORD="$pw" pg_dump -h "$CFG_DB_HOST" -p "$CFG_DB_PORT" -U "$u" --data-only -t cms_identity -f "$ident" "$n" || die "could not save this CMS's identity - nothing changed"
+  chmod 600 "$dump" "$ident"; say "backup written: $dump"
+  ( cd "$CMSD/backend" && DB_HOST="$CFG_DB_HOST" DB_PORT="$CFG_DB_PORT" DB_NAME="$n" DB_USER="$u" DB_PASSWORD="$pw" \
+      node -e "require('./src/services/autopilot').saveSetup().then(()=>require('./src/db').pool.end()).catch((e)=>{console.error(e.message);process.exit(1)})" ) || die "could not save the posts and accounts - nothing changed"
+  for s in $(pg_su_db "$n" "SELECT subname FROM pg_subscription WHERE subdbid = (SELECT oid FROM pg_database WHERE datname = current_database())"); do
+    pg_su_db "$n" "DROP SUBSCRIPTION $s" >/dev/null 2>&1 && continue
+    pg_su_db "$n" "ALTER SUBSCRIPTION $s DISABLE" >/dev/null; pg_su_db "$n" "ALTER SUBSCRIPTION $s SET (slot_name = NONE)" >/dev/null; pg_su_db "$n" "DROP SUBSCRIPTION $s" >/dev/null
+  done
+  pg_su "ALTER DATABASE \"$n\" ALLOW_CONNECTIONS false" >/dev/null
+  pg_su "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '$n' AND pid <> pg_backend_pid()" >/dev/null
+  sleep 2
+  pg_su "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE database = '$n' AND NOT active" >/dev/null
+  pg_su "DROP DATABASE \"$n\" WITH (FORCE)" >/dev/null || { pg_su "ALTER DATABASE \"$n\" ALLOW_CONNECTIONS true" >/dev/null; die "could not remove the old database (backup: $dump)"; }
+  # the check value of the custody chain kept outside the database belongs to the old database
+  find "$ROOT" -type f -path '*/.evidence/custody-anchor.log' -exec mv {} {}."$ts".old \; 2>/dev/null || true
+  say "building a clean database"
+  ( export CMS_CLUSTER=off CMS_DISCOVERY=off; do_start >/dev/null ) || die "the clean database could not be built - backup: $dump ; see: bash start.sh logs"
+  do_stop
+  PGPASSWORD="$pw" psql -h "$CFG_DB_HOST" -p "$CFG_DB_PORT" -U "$u" -d "$n" -q -v ON_ERROR_STOP=1 -c 'DELETE FROM cms_identity' -f "$ident" >/dev/null || die "could not restore this CMS's identity from $ident"
+  say "starting - it now copies everything from $main"
+  do_start >/dev/null || die "the CMS did not start - see: bash start.sh logs"
+  ( cd "$CMSD/backend" && MAIN_HOST="$main" DB_HOST="$CFG_DB_HOST" DB_PORT="$CFG_DB_PORT" DB_NAME="$n" DB_USER="$u" DB_PASSWORD="$pw" node scripts/verify_sync.js )
+}
+
+# bash start.sh recover-posts [name] : find RPF posts in the safety copies of earlier joins and put them back
+do_recover_posts() {
+  local u n pw
+  u="$(envget "$RPFD/.env" DB_USER)"; n="$(envget "$RPFD/.env" DB_NAME)"; pw="$(envget "$RPFD/.env" DB_PASSWORD)"
+  ( cd "$CMSD/backend" && ROOT_DIR="$ROOT" POST_NAME="$1" DB_HOST="$CFG_DB_HOST" DB_PORT="$CFG_DB_PORT" DB_NAME="${n:-$CFG_DB_NAME}" DB_USER="${u:-$CFG_DB_USER}" DB_PASSWORD="$pw" node scripts/recover_posts.js )
+}
+
+# bash start.sh check-peers : which listed CMS are connected, and what to do for those that are not
+do_check_peers() {
+  local u n pw
+  u="$(envget "$RPFD/.env" DB_USER)"; n="$(envget "$RPFD/.env" DB_NAME)"; pw="$(envget "$RPFD/.env" DB_PASSWORD)"
+  ( cd "$CMSD/backend" && DB_HOST="$CFG_DB_HOST" DB_PORT="$CFG_DB_PORT" DB_NAME="${n:-$CFG_DB_NAME}" DB_USER="${u:-$CFG_DB_USER}" DB_PASSWORD="$pw" node scripts/check_peers.js )
 }
 
 do_start() {
@@ -620,6 +737,9 @@ do_start() {
   Stop: bash start.sh stop      Logs: bash start.sh logs
 MSG
   [[ $DEMO == 0 ]] && echo "  First time: sign in to the portal as the administrator (admin), open the CMS console and create the zone, the posts and the logins (Users: operator, post_user, vms_user) - or run: bash start.sh --demo-data"
+  if (( ${#PEER_HOSTS[@]} )) && cluster_on; then
+    say "CMS listed in config/cms-peers.conf:"; do_check_peers || true
+  fi
   return 0
 }
 
@@ -635,5 +755,8 @@ case "$CMD" in
   allow-train) do_allow_train "$ARG" ;;
   trains) do_trains ;;
   choose-ip) pick_ip ;;
+  check-peers) own_database_guard; do_check_peers ;;
+  resync) do_resync ;;
+  recover-posts) own_database_guard; do_recover_posts "$ARG" ;;
   logs) (cd "$RPFD" && bash scripts/start.sh logs "${ARG:-all}") ;;
 esac

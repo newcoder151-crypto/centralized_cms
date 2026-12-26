@@ -82,7 +82,9 @@ module.exports = {
     enabled: !["off", "no", "0", "false"].includes(str("CMS_DISCOVERY").toLowerCase()),
     port: process.env.CMS_DISCOVERY_PORT ? Number(process.env.CMS_DISCOVERY_PORT) : undefined,
     key: str("CMS_CLUSTER_KEY"),
-    seeds: list("CMS_SEED_URLS"),
+    peers: list("CMS_PEERS"),                                  // config/cms-peers.conf as URLs; the first one is the main CMS
+    seeds: list("CMS_PEERS").concat(list("CMS_SEED_URLS")),
+    scan: !["off", "no", "0", "false"].includes(str("CMS_DISCOVERY_SCAN").toLowerCase()),
     broadcast: list("CMS_DISCOVERY_BROADCAST"),
     publicUrl: str("CMS_PUBLIC_URL"),
     name: str("CMS_NODE_NAME"),

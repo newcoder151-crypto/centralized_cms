@@ -15,7 +15,17 @@ let client = null; let started = false; let stopping = false; let backoff = 500;
 
 const subscribe = (fn) => { listeners.add(fn); return () => listeners.delete(fn); };
 
+// A bulk change (a join, a merge, a large import) makes thousands of events. Screens are not told about each one: above BURST in a second they get
+// a single "reload" instead, which raises no pop-up or sound.
+const BURST = 8;
+let windowAt = 0; let inWindow = 0; let held = null;
 function dispatch(evt) {
+  const now = Date.now();
+  if (now - windowAt > 1000) { windowAt = now; inWindow = 0; }
+  if (evt.t !== 'resync' && ++inWindow > BURST) {
+    if (!held) { held = setTimeout(() => { held = null; dispatch({ t: 'resync' }); }, 3000); held.unref(); }
+    return;
+  }
   for (const fn of listeners) { try { fn(evt); } catch (e) { console.error('live listener:', e.message); } }
   const data = `event: change\ndata: ${JSON.stringify(evt)}\n\n`;
   for (const s of streams) { if (s.allow(evt)) s.res.write(data); }

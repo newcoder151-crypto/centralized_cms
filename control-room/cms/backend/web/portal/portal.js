@@ -88,6 +88,12 @@
     } catch (e) { errBox.textContent = e.message; if (e.status === 401) signOut(); }
   }
 
+  /** The RPF dashboard's own sign-in / registration screen (an earlier RPF session of this browser is ended first). */
+  function rpfAuth(tab) {
+    try { localStorage.removeItem("rpf_token"); sessionStorage.removeItem("rpf_token"); } catch (_) { /* blocked */ }
+    location.href = `/rpf/?${tab}`;
+  }
+
   async function renderHome(user, apps, justSignedIn) {
     // an account with exactly one dashboard (and nothing to choose) goes straight in
     if (justSignedIn && apps.length === 1 && user.role !== "super_admin") return enter(apps[0], {}, h("div"));
@@ -97,12 +103,15 @@
     const tiles = apps.map((a) => {
       let sel = null;
       const extra = [];
-      if (a.id === "rpf" && user.role === "super_admin") {
-        sel = h("select", { "aria-label": "Open the RPF dashboard as post" }, posts.length ? posts.map((p) => h("option", { value: p.id }, `${p.name} (${p.zone_name})`)) : [h("option", { value: "" }, "no posts yet")]);
+      const isRpfAdmin = a.id === "rpf" && user.role === "super_admin";
+      const open = () => (isRpfAdmin && !posts.length ? rpfAuth("register") : enter(a, sel ? { post_id: Number(sel.value) } : {}, err));
+      if (isRpfAdmin && posts.length) {
+        sel = h("select", { "aria-label": "Open the RPF dashboard as post" }, posts.map((p) => h("option", { value: p.id }, `${p.name} (${p.zone_name})`)));
         extra.push(h("div", { class: "muted" }, "Open as post:"), sel);
       }
       return h("div", { class: "tile" }, h("h2", {}, a.name), h("p", {}, a.about), extra,
-        h("button", { class: "btn primary", onclick: () => enter(a, sel ? { post_id: Number(sel.value) } : {}, err) }, "Open"));
+        h("button", { class: "btn primary", onclick: open }, isRpfAdmin && !posts.length ? "Register / sign in" : "Open"),
+        isRpfAdmin && posts.length ? h("button", { class: "btn", onclick: () => rpfAuth("signin") }, "Officer sign in / register") : null);
     });
     app.replaceChildren(h("div", { class: "center" }, h("div", { class: "card portal" },
       h("div", { class: "top" }, h("div", { class: "grow" }, h("h1", {}, "Control room"),

@@ -45,7 +45,7 @@ function compose(cmsApp) {
   // security headers on every response; brakes on password guessing and on the portal / VMS APIs
   app.use(securityHeaders);
   const loginBrake = rateLimit({ windowMs: 60000, max: 20, name: "sign-in attempts" });
-  app.post(["/hub/api/login", "/console/api/auth/login", "/api/auth/login"], loginBrake);
+  app.post(["/hub/api/login", "/console/api/auth/login", "/api/auth/login", "/api/setup/register"], loginBrake);
   app.use(["/hub/api", "/vms/api"], rateLimit({ windowMs: 60000, max: 600, name: "requests" }));
   const baseHeaders = (extra) => (req, res, next) => {
     res.set({ "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", ...extra });
@@ -68,9 +68,7 @@ function compose(cmsApp) {
   let rpfApp = null;
   if (rpfThere) {
     rpfApp = require(path.join(RPF_DIR, "src", "server")).buildApp();
-    // Posts and officers are created by the administrators (CMS console -> Users), not by a public form.
-    app.get("/api/setup", noStore, (req, res) => res.json({ registered: true, zones: [], officers: 1, managed_by_admin: true }));
-    app.post("/api/setup/register", (req, res) => res.status(403).json({ error: "posts and officer logins are created by the CMS administrator (CMS console -> Users)" }));
+    // Sign in / Register post: the RPF's own /api/setup answers (the first post is open; further ones need a current officer's confirmation).
     app.get(/^\/rpf\/?$/, (req, res, next) => { req.url = "/index.html"; rpfApp(req, res, next); });
   }
 

@@ -1,7 +1,7 @@
 const jwt = require("jsonwebtoken");
 const config = require("../config");
 const { pool } = require("../db");
-const { unauthorized, forbidden, wrap } = require("../errors");
+const { unauthorized, forbidden, wrap, HttpError } = require("../errors");
 const { pwTag, tagMatches, JWT_VERIFY } = require("../services/authPolicy");
 
 // Who may use the CMS console. post_user is an RPF role and has no business here.
@@ -32,6 +32,8 @@ const requireAuth = wrap(async (req, res, next) => {
     [payload.sub],
   );
   const u = rows[0];
+  if ((!u || !tagMatches(payload, u.password_hash)) && require("../services/autopilot").isJoining())
+    throw new HttpError(503, "this CMS is joining the other one - ready in a few minutes");
   if (!u || u.status !== "active" || !CONSOLE_ROLES.includes(u.role))
     throw unauthorized("account not active");
   if (!tagMatches(payload, u.password_hash)) throw unauthorized("session expired or invalid");   // the password changed since this sign-in

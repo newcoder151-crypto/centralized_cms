@@ -23,11 +23,12 @@ const config = require('../config');
 const ALIVE_S = 30;            // answered over HTTP within this long = online
 const BEACON_EVERY_MS = 5000;
 const HELLO_EVERY_MS = 10000;
+const SCAN_EVERY_MS = 30000;
 const MAX_SKEW_MS = 5 * 60 * 1000;
 const startedAt = Date.now();
 
 const D = config.discovery;
-let sock = null; let beaconTimer = null; let helloTimer = null; let running = false;
+let sock = null; let scanTimer = null; let beaconTimer = null; let helloTimer = null; let running = false;
 let idCache = { at: 0, row: null };
 
 // ------------------------------------------------------------------------------------------------------------------
@@ -72,7 +73,9 @@ const freshTs = (ts) => Number.isFinite(Number(ts)) && Math.abs(Date.now() - Num
 function requireKey(req, res, next) {
   if (!D.enabled) return res.status(404).json({ error: 'automatic discovery is switched off on this CMS' });
   const ts = req.get('x-dir-ts'); const uid = String(req.get('x-dir-uid') || ''); const sig = req.get('x-dir-sig');
-  if (!ts || !sig || !freshTs(ts) || !same(sig, hmac('hello', uid, ts))) return res.status(401).json({ error: 'cluster key does not match' });
+  if (!ts || !sig || !same(sig, hmac('hello', uid, ts))) return res.status(401).json({ error: 'cluster key does not match' });
+  // right key, but the two PCs' clocks differ (offline networks have no time server): tell the caller our time, it signs again with it
+  if (!freshTs(ts)) return res.status(401).json({ error: 'clock differs', time: Date.now() });
   req.dirPeer = uid;
   next();
 }
@@ -86,14 +89,15 @@ const fpTag = (fp) => (fp && !String(fp).startsWith('pending-') ? crypto.createH
 async function trainsSummary() {
   try {
     const { rows } = await pool.query(
-      `SELECT n.train_no, n.mnvr_uid, n.mnvr_uid_origin_at, n.cert_fingerprint, COALESCE(n.unit_no, n.id) AS unit_no, n.name, (n.last_seen > now() - interval '2 minutes') AS online,
+      `SELECT n.id, n.train_no, n.mnvr_uid, n.mnvr_uid_origin_at, n.cert_fingerprint, COALESCE(n.unit_no, n.id) AS unit_no, n.name, (n.last_seen > now() - interval '2 minutes') AS online,
               (SELECT COUNT(*) FROM camera c WHERE c.nvr_id = n.id AND c.active)::int AS cameras
          FROM nvr_unit n WHERE n.status <> 'removed' ORDER BY n.train_no NULLS LAST, 3`);   // every unit: there is no limit
     const by = new Map();
+    const tunnel = require('./tunnel');
     for (const r of rows) {
       const k = (r.train_no || '').trim() || '-';
       if (!by.has(k)) by.set(k, { train_no: k === '-' ? null : k, units: [] });
-      by.get(k).units.push({ mnvr_uid: r.mnvr_uid, unit_no: r.unit_no, name: r.name, online: r.online, cameras: r.cameras, fp: fpTag(r.cert_fingerprint), origin: r.mnvr_uid_origin_at });
+      by.get(k).units.push({ mnvr_uid: r.mnvr_uid, unit_no: r.unit_no, name: r.name, online: r.online, cameras: r.cameras, vms: tunnel.isOnline(r.id), fp: fpTag(r.cert_fingerprint), origin: r.mnvr_uid_origin_at });
     }
     return [...by.values()];
   } catch (_) { return []; }
@@ -118,11 +122,13 @@ async function event(kind, message) { await pool.query(`INSERT INTO cluster_even
 async function note(p, { source, learnedFrom, heard }) {
   const me = await identity();
   if (!p.cms_uid || p.cms_uid === me.cms_uid || !/^CMS-[0-9A-F]{6}$/.test(p.cms_uid)) return;
+  if (require('./addCms').isRemoved({ uid: p.cms_uid, uuid: p.cms_uuid, url: p.url })) return;      // removed by an administrator
   const prev = (await pool.query(`SELECT cms_uuid, url, forgotten_at FROM cms_directory WHERE cms_uid = $1`, [p.cms_uid])).rows[0];
   if (prev && p.cms_uuid && prev.cms_uuid && String(prev.cms_uuid) !== String(p.cms_uuid)) {
     await pool.query(`UPDATE cms_directory SET error = 'another CMS uses the same id - one of them must be reinstalled' WHERE cms_uid = $1`, [p.cms_uid]);
     return;
   }
+  if (heard && p.url) await pool.query(`DELETE FROM cms_directory WHERE url = $1 AND cms_uid <> $2 AND (NOT reachable OR last_ok_at IS NULL OR last_ok_at < now() - interval '30 seconds')`, [p.url, p.cms_uid]);
   await pool.query(
     `INSERT INTO cms_directory (cms_uid, cms_uuid, name, location, url, version, source, learned_from, last_seen)
           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, CASE WHEN $9 THEN now() END)
@@ -151,17 +157,34 @@ function broadcastTargets() {
 // that use the SAME DATABASE (a copied folder pointing at the first PC's database): they are one CMS, not two. It is reported, never hidden.
 const INSTANCE = crypto.randomBytes(8).toString('hex');
 const duplicates = new Map();
-async function sendBeacon() {
+const answered = new Map();   // address -> when its beacon was last answered directly
+
+/**
+ * Every address of this PC's own networks (at most the /24 around its address). Many switches, access points and virtual networks drop
+ * broadcasts but carry ordinary packets: the announcement is therefore also sent to each address directly (CMS_DISCOVERY_SCAN, on by default).
+ */
+function scanTargets() {
+  if (!D.scan) return [];
+  const out = new Set();
+  for (const i of lanAddresses()) {
+    const a = i.address.split('.').map(Number); const m = i.netmask.split('.').map(Number);
+    m[0] = 255; m[1] = 255; m[2] = 255;                      // never more than 254 addresses per network card
+    const base = a[3] & m[3]; const size = 256 - m[3];
+    for (let h = base + 1; h < base + size - 1; h++) if (h !== a[3]) out.add(`${a[0]}.${a[1]}.${a[2]}.${h}`);
+  }
+  return [...out];
+}
+async function sendBeacon(only) {
   if (!sock) return;
   try {
     const me = await identity(); const ts = Date.now();
     const msg = Buffer.from(JSON.stringify({ v: 1, uid: me.cms_uid, uuid: me.cms_uuid, name: me.name, location: me.location, port: config.port, version: config.version, inst: INSTANCE, ts, sig: hmac('beacon', me.cms_uid, me.cms_uuid, config.port, ts) }));
-    for (const t of broadcastTargets()) sock.send(msg, D.port, t, () => { /* a network without broadcast: the other ways (seeds, gossip) still work */ });
+    for (const t of only || broadcastTargets()) sock.send(msg, D.port, t, () => { /* a network without broadcast: the other ways (seeds, gossip) still work */ });
   } catch (_) { /* next time */ }
 }
 async function onBeacon(buf, rinfo) {
   let m; try { m = JSON.parse(buf.toString('utf8')); } catch (_) { return; }
-  if (!m || m.v !== 1 || !m.uid || !m.port || !freshTs(m.ts) || !same(m.sig || '', hmac('beacon', m.uid, m.uuid, m.port, m.ts))) return;
+  if (!m || m.v !== 1 || !m.uid || !m.port || !same(m.sig || '', hmac('beacon', m.uid, m.uuid, m.port, m.ts))) return;
   try {
     const own = await identity();
     if (m.uid === own.cms_uid) {
@@ -173,6 +196,8 @@ async function onBeacon(buf, rinfo) {
       return;
     }
     await note({ cms_uid: m.uid, cms_uuid: m.uuid, name: m.name, location: m.location, version: m.version, url: `http://${rinfo.address}:${Number(m.port)}` }, { source: 'broadcast', heard: true });
+    // answer it directly, so it also learns about us when our broadcasts do not reach it
+    if (Date.now() - (answered.get(rinfo.address) || 0) > 30000) { answered.set(rinfo.address, Date.now()); sendBeacon([rinfo.address]); }
   } catch (e) { console.warn('directory:', e.message); }
 }
 
@@ -180,9 +205,14 @@ async function onBeacon(buf, rinfo) {
 // hello (HTTP): ask a CMS who it is and what it knows
 // ------------------------------------------------------------------------------------------------------------------
 async function callHello(url) {
-  const me = await identity(); const ts = Date.now();
-  const t0 = Date.now();
-  const r = await fetch(url.replace(/\/+$/, '') + '/cluster/hello', { headers: { 'X-Dir-Uid': me.cms_uid, 'X-Dir-Ts': String(ts), 'X-Dir-Sig': hmac('hello', me.cms_uid, ts) }, signal: AbortSignal.timeout(2500) });
+  const me = await identity();
+  const ask = (ts) => fetch(url.replace(/\/+$/, '') + '/cluster/hello', { headers: { 'X-Dir-Uid': me.cms_uid, 'X-Dir-Ts': String(ts), 'X-Dir-Sig': hmac('hello', me.cms_uid, ts) }, signal: AbortSignal.timeout(2500) });
+  let t0 = Date.now();
+  let r = await ask(t0);
+  if (r.status === 401) {
+    const j = await r.clone().json().catch(() => ({}));
+    if (Number.isFinite(j.time)) { t0 = Date.now(); r = await ask(j.time); }
+  }
   const rtt = Date.now() - t0;
   if (r.status === 401) throw Object.assign(new Error('answers, but with another cluster key'), { code: 'KEY' });
   if (!r.ok) throw new Error(`HTTP ${r.status}`);
@@ -285,13 +315,15 @@ async function start() {
   console.log(`CMS ${me.cms_uid} "${me.name}" looks for other CMS (beacon port ${D.port}/udp)`);
   const tick = async () => { try { await refresh(); } catch (e) { console.warn('directory refresh:', e.message); } };
   sendBeacon();
-  beaconTimer = setInterval(sendBeacon, BEACON_EVERY_MS); beaconTimer.unref();
+  beaconTimer = setInterval(() => sendBeacon(), BEACON_EVERY_MS); beaconTimer.unref();
+  const scan = () => { const t = scanTargets(); if (t.length) sendBeacon(t); };
+  scan(); scanTimer = setInterval(scan, SCAN_EVERY_MS); scanTimer.unref();
   setTimeout(tick, 1500).unref();
   helloTimer = setInterval(tick, HELLO_EVERY_MS); helloTimer.unref();
 }
 function stop() {
   running = false;
-  clearInterval(beaconTimer); clearInterval(helloTimer);
+  clearInterval(beaconTimer); clearInterval(helloTimer); clearInterval(scanTimer);
   if (sock) { try { sock.close(); } catch (_) { /* gone */ } sock = null; }
 }
 
@@ -307,6 +339,23 @@ async function localRow() {
     stats: await cluster.localStats(), trains: await trainsSummary(), uptime_s: Math.round((Date.now() - startedAt) / 1000),
   };
 }
+/** Is this an address of this very PC and port (an old entry of this CMS must not show as a second, offline one)? */
+function isOwnUrl(url) {
+  try {
+    const u = new URL(url);
+    const local = ['localhost', '127.0.0.1'].concat(Object.values(os.networkInterfaces()).flat().filter(Boolean).map((i) => i.address));
+    return Number(u.port || 80) === Number(config.port) && local.includes(u.hostname);
+  } catch (_) { return false; }
+}
+/** Ask the CMS at this address who it is (signed) and put it in the list. */
+async function lookup(url) {
+  const { j } = await callHello(url);
+  await note({ cms_uid: j.cms_uid, cms_uuid: j.cms_uuid, name: j.name, location: j.location, version: j.version, url }, { source: 'config', heard: true });
+  const row = (await pool.query(`SELECT * FROM cms_directory WHERE cms_uid = $1`, [j.cms_uid])).rows[0];
+  if (row) await checkPeer(row).catch(() => {});
+  return j;
+}
+
 async function overview() {
   const me = await localRow();
   const rows = (await pool.query(`SELECT * FROM cms_directory ORDER BY cms_uid`)).rows;
@@ -318,15 +367,20 @@ async function overview() {
     const status = forgotten ? 'forgotten' : r.reachable && okAge != null && okAge < ALIVE_S ? 'online' : seenAge != null && seenAge < ALIVE_S ? 'unreachable' : 'offline';
     return { ...r, is_me: false, status, seen_age_s: seenAge == null ? null : Math.round(seenAge), ok_age_s: okAge == null ? null : Math.round(okAge) };
   });
-  const shown = peers.filter((p) => p.status !== 'forgotten');
+  const live = new Set(peers.filter((p) => p.status === 'online').map((p) => p.url));
+  const shown = peers.filter((p) => p.status !== 'forgotten' && !(p.url && isOwnUrl(p.url)) && !(p.status !== 'online' && live.has(p.url)));
   const online = 1 + shown.filter((p) => p.status === 'online').length;
   const all = [me, ...shown];
-  const sum = (f) => all.reduce((a, n) => a + (+((n.stats || {})[f]) || 0), 0);
-  const trainSet = new Set(); let units = 0;
-  for (const n of all) for (const t of n.trains || []) { if (t.train_no) trainSet.add(`${n.cms_uid}|${String(t.train_no).toLowerCase()}`); units += (t.units || []).length; }
+  // CMS that share their data all report the same units: every M-NVR and train is counted ONCE
+  const unit = new Map(); const trainSet = new Set();
+  for (const n of all) for (const t of n.trains || []) {
+    if (t.train_no) trainSet.add(String(t.train_no).trim().toLowerCase());
+    for (const u of t.units || []) unit.set(u.mnvr_uid, unit.get(u.mnvr_uid) || !!u.online);
+  }
+  const units = unit.size; const unitsOnline = [...unit.values()].filter(Boolean).length;
   return {
     enabled: D.enabled, port: D.port, self: me, peers: shown, duplicates: [...duplicates.values()].filter((d) => Date.now() - d.at < 120000), forgotten: peers.length - shown.length,
-    summary: { cms: all.length, online, offline: all.length - online, mnvrs: units, mnvrs_online: sum('nvrs_online'), trains: trainSet.size },
+    summary: { cms: all.length, online, offline: all.length - online, mnvrs: units, mnvrs_online: unitsOnline, trains: trainSet.size },
   };
 }
 async function forget(uid) {
@@ -341,4 +395,4 @@ async function rename({ name, location }) {
   return me.cms_uid;
 }
 
-module.exports = { identity, hello, requireKey, start, stop, refresh, reconcileUids, overview, forget, rename, note, ownUrl, fpTag };
+module.exports = { lookup, isOwnUrl, identity, hello, requireKey, start, stop, refresh, reconcileUids, overview, forget, rename, note, ownUrl, fpTag };

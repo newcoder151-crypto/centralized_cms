@@ -18,8 +18,7 @@ async function lookupInCluster(fingerprint) {
   if (!peers.length) return null;
   const answers = await Promise.all(peers.map(async (p) => {
     try {
-      const h = await cluster.signHeaders('GET', '/cluster/internal/mnvr-by-fp');
-      const r = await fetch(`${p.url.replace(/\/+$/, '')}/cluster/internal/mnvr-by-fp?tag=${tag}`, { headers: h, signal: AbortSignal.timeout(1500) });
+      const r = await cluster.withPeerClock(async (at) => fetch(`${p.url.replace(/\/+$/, '')}/cluster/internal/mnvr-by-fp?tag=${tag}`, { headers: await cluster.signHeaders('GET', '/cluster/internal/mnvr-by-fp', at), signal: AbortSignal.timeout(1500) }));
       if (!r.ok) return null;
       const j = await r.json();
       return j.found ? j : null;

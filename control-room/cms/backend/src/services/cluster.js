@@ -69,20 +69,22 @@ function ensureSecret() {
 /** The password of the replication account (start.sh sets the same one on every PostgreSQL). */
 const replPassword = () => { const d = derive('repl'); return d ? d.slice(0, 32) : null; };
 const sig = (key, node, ts, method, p) => crypto.createHmac('sha256', key).update(`${node}.${ts}.${method.toUpperCase()}.${p}`).digest('hex');
-async function signHeaders(method, p) {
+async function signHeaders(method, p, at) {
   const key = secret(); const me = await self();
   if (!key || !me) throw new Error('this CMS is not part of a cluster (no cluster secret)');
-  const ts = Date.now();
+  const ts = at || Date.now();
   return { 'X-Cluster-Node': me.node_uuid, 'X-Cluster-Ts': String(ts), 'X-Cluster-Sig': sig(key, me.node_uuid, ts, method, p) };
 }
 /** Express middleware: the request must be signed by a CMS that knows the cluster secret. */
 function requireCluster(req, res, next) {
   const key = secret();
   const node = req.get('x-cluster-node'); const ts = Number(req.get('x-cluster-ts')); const got = String(req.get('x-cluster-sig') || '');
-  if (!key || !node || !Number.isFinite(ts) || Math.abs(Date.now() - ts) > 120000) return res.status(401).json({ error: 'cluster authentication failed' });
+  if (!key || !node || !Number.isFinite(ts)) return res.status(401).json({ error: 'cluster authentication failed' });
   const want = sig(key, node, ts, req.method, req.baseUrl + req.path);
   const a = Buffer.from(got); const b = Buffer.from(want);
   if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return res.status(401).json({ error: 'cluster authentication failed' });
+  // signed with the right key but the clocks differ: tell the caller our time (it signs again), old captured requests stay refused
+  if (Math.abs(Date.now() - ts) > 120000) return res.status(401).json({ error: 'clock differs', time: Date.now() });
   req.clusterNode = node;
   next();
 }
@@ -97,14 +99,24 @@ async function nodes({ withRemoved = false } = {}) {
 async function nodeByNo(no) { return (await pool.query(`SELECT * FROM cms_node WHERE node_no = $1`, [no])).rows[0] || null; }
 async function isAlive(no) { return (await pool.query(`SELECT cms_node_alive($1) AS a`, [no])).rows[0].a; }
 
+/** fetch() that signs again with the other CMS's time when the clocks of the two PCs differ. `send(at)` performs the request. */
+async function withPeerClock(send) {
+  const r = await send(undefined);
+  if (r.status !== 401) return r;
+  const j = await r.clone().json().catch(() => ({}));
+  return Number.isFinite(j.time) ? send(j.time) : r;
+}
+
 /** GET / POST to another CMS (signed). Returns the fetch Response. */
 async function callNode(node, method, p, { body, range, hop, timeoutMs = 15000 } = {}) {
   if (!node || !node.url) throw new Error('that CMS has no address (URL) in the registry');
-  const headers = { ...(await signHeaders(method, p)) };
-  if (range) headers.Range = range;
-  if (hop) headers['X-Cluster-Hop'] = '1'; // already forwarded once: the receiver must not forward it again
-  if (body !== undefined) headers['Content-Type'] = 'application/json';
-  return fetch(node.url.replace(/\/+$/, '') + p, { method, headers, body: body !== undefined ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(timeoutMs) });
+  return withPeerClock(async (at) => {
+    const headers = { ...(await signHeaders(method, p.split('?')[0], at)) };
+    if (range) headers.Range = range;
+    if (hop) headers['X-Cluster-Hop'] = '1'; // already forwarded once: the receiver must not forward it again
+    if (body !== undefined) headers['Content-Type'] = 'application/json';
+    return fetch(node.url.replace(/\/+$/, '') + p, { method, headers, body: body !== undefined ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(timeoutMs) });
+  });
 }
 
 /**
@@ -160,6 +172,10 @@ async function init() {
   await pool.query(
     `UPDATE cms_node SET name = COALESCE(NULLIF(name, ''), NULLIF($2, ''), name), location = COALESCE(NULLIF(location, ''), NULLIF($3, '')), url = COALESCE(NULLIF(url, ''), NULLIF($4, '')), version = $5, started_at = now(), last_seen = now()
       WHERE node_uuid = $1`, [me.node_uuid, name, location, url, config.version]);
+  const mine = Object.values(os.networkInterfaces()).flat().filter(Boolean).map((i) => i.address);
+  const stored = (await pool.query(`SELECT url FROM cms_node WHERE node_uuid = $1`, [me.node_uuid])).rows[0];
+  if (url && stored && stored.url && stored.url !== url && /^https?:\/\/\d+\.\d+\.\d+\.\d+(:|\/|$)/.test(stored.url) && !mine.includes(new URL(stored.url).hostname))
+    await pool.query(`UPDATE cms_node SET url = $2 WHERE node_uuid = $1`, [me.node_uuid, url]);
   try { await pool.query(`SELECT cms_enable_live_triggers()`); await pool.query(`SELECT cms_refresh_publication()`); await pool.query(`SELECT cms_install_idempotent_apply()`); } catch (e) { console.warn('cluster: could not refresh replication settings:', e.message); }
   await event('start', me.node_no, `${me.name || 'this CMS'} started (version ${config.version})`);
   return self({ fresh: true });
@@ -241,7 +257,7 @@ async function replication() {
     out.wal_level = (await pool.query(`SHOW wal_level`)).rows[0].wal_level;
     out.publication = (await pool.query(`SELECT p.pubname, (SELECT count(*)::int FROM pg_publication_tables t WHERE t.pubname = p.pubname) AS tables FROM pg_publication p WHERE p.pubname = 'cms_pub'`)).rows[0] || null;
     out.subscriptions = (await pool.query(
-      `SELECT s.subname, s.subenabled, split_part(s.subconninfo, ' password', 1) AS conninfo, st.pid, st.received_lsn, st.last_msg_receipt_time, st.latest_end_time,
+      `SELECT s.subname, s.subenabled, NULL::text AS conninfo, st.pid, st.received_lsn, st.last_msg_receipt_time, st.latest_end_time,
               (SELECT COALESCE(ss.apply_error_count, 0) + COALESCE(ss.sync_error_count, 0) FROM pg_stat_subscription_stats ss WHERE ss.subid = s.oid) AS errors,
               (SELECT count(*)::int FROM pg_subscription_rel r WHERE r.srsubid = s.oid AND r.srsubstate <> 'r') AS tables_syncing
          FROM pg_subscription s LEFT JOIN pg_stat_subscription st ON st.subid = s.oid AND st.relid IS NULL ORDER BY s.subname`)).rows;
@@ -266,6 +282,10 @@ async function overview() {
     const degraded = !isMe && !n.removed_at && alive && reachableNow && (seenAge == null || seenAge > 120);
     return { ...n, is_me: isMe, status: n.removed_at ? 'removed' : !alive ? 'offline' : degraded ? 'degraded' : 'online', reachable: isMe ? true : !!(p && p.reachable), rtt_ms: p ? p.rtt_ms : null, last_check_at: p ? p.last_check_at : null, last_ok_at: p ? p.last_ok_at : null, skew_ms: p ? p.skew_ms : null, error: p ? p.error : null, seen_age_s: seenAge == null ? null : Math.round(seenAge) };
   });
+  // an older installation on an address that is in use again is not a second CMS: not listed
+  const same = (a, b) => a && b && String(a).replace(/\/+$/, '') === String(b).replace(/\/+$/, '');
+  const stale = (n) => !n.is_me && n.status !== 'online' && rows.some((o) => o !== n && (o.is_me || o.status === 'online') && same(o.url, n.url));
+  for (let i = rows.length - 1; i >= 0; i--) if (stale(rows[i])) rows.splice(i, 1);
   const active = rows.filter((r) => r.status !== 'removed');
   const online = active.filter((r) => r.status === 'online' || r.status === 'degraded').length;
   const events = (await pool.query(`SELECT id, at, kind, node_no, message FROM cluster_event ORDER BY id DESC LIMIT 40`)).rows;
@@ -337,11 +357,13 @@ async function allocateNode({ name, location, url, node_uuid, db }, { hop = fals
     await c.query('BEGIN');
     await c.query(`SELECT pg_advisory_xact_lock(7311)`);
     const dup = (await c.query(`SELECT * FROM cms_node WHERE node_uuid = $1`, [node_uuid])).rows[0];
+    // one address = one CMS: an earlier installation on it (database rebuilt, join-cluster) leaves the list, or it would be counted for ever
+    if (url) await c.query(`UPDATE cms_node SET removed_at = now() WHERE url = $1 AND node_uuid <> $2 AND node_uuid <> $3 AND removed_at IS NULL`, [url, node_uuid, me.node_uuid]);
     let no;
-    if (dup) { no = dup.node_no; await c.query(`UPDATE cms_node SET removed_at = NULL, name = $2, location = COALESCE($3, location), url = COALESCE($4, url) WHERE node_uuid = $1`, [node_uuid, name, location || null, url || null]); }
+    if (dup) { no = dup.node_no; await c.query(`UPDATE cms_node SET removed_at = NULL, name = $2, location = COALESCE($3, location), url = COALESCE($4, url), role = 'standby' WHERE node_uuid = $1`, [node_uuid, name, location || null, url || null]); }
     else {
       no = (await c.query(`SELECT COALESCE(MAX(node_no), 0) + 1 AS n FROM cms_node`)).rows[0].n;
-      await c.query(`INSERT INTO cms_node (node_uuid, node_no, name, location, url) VALUES ($1, $2, $3, $4, $5)`, [node_uuid, no, name, location || null, url || null]);
+      await c.query(`INSERT INTO cms_node (node_uuid, node_no, name, location, url, role) VALUES ($1, $2, $3, $4, $5, 'standby')`, [node_uuid, no, name, location || null, url || null]);
     }
     await c.query('COMMIT');
     out = { cluster_id: me.cluster_id, node_no: no, node_uuid, rejoin: !!dup };
@@ -385,6 +407,6 @@ async function aliveCopyHolder(holderNo, kind, id) {
 }
 
 module.exports = {
-  ID_SPACE, self, isClustered, nodeOfId, secret, ensureSecret, replPassword, signHeaders, requireCluster, nodes, nodeByNo, isAlive, callNode, proxyMedia, proxyMediaFailover, mediaCandidates, aliveCopyHolder, downloadFromNode,
+  ID_SPACE, self, isClustered, nodeOfId, secret, ensureSecret, replPassword, signHeaders, withPeerClock, requireCluster, nodes, nodeByNo, isAlive, callNode, proxyMedia, proxyMediaFailover, mediaCandidates, aliveCopyHolder, downloadFromNode,
   init, beat, probe, overview, replication, createCluster, allocateNode, joinDone, leaderNode, dbEndpoint, event, localStats,
 };
